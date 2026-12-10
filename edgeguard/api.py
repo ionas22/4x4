@@ -48,9 +48,11 @@ from edgeguard.models import (
     RelayControlIn,
     RfidCardAddIn,
     RfidCardDeleteIn,
+    RoomUpdateIn,
     TelemetryIn,
     TelemetryOut,
     ThermostatQuickIn,
+    VacuumCommandIn,
     VisionIn,
     VisionOut,
 )
@@ -91,6 +93,7 @@ async def lifespan(_app: FastAPI):
     tasks = [
         asyncio.create_task(home.control_loop(stop_bg_event)),
         asyncio.create_task(home.weather_loop(stop_bg_event)),
+        asyncio.create_task(home.rooms.loop(stop_bg_event)),
         asyncio.create_task(hub.monitor_watchdog_and_inactivity_loop(stop_bg_event)),
         asyncio.create_task(hub.active_net_probe_loop(stop_bg_event)),
         asyncio.create_task(hub.alert_outbox_worker_loop(stop_bg_event)),
@@ -643,6 +646,33 @@ async def put_home_thermostat(body: ThermostatQuickIn) -> dict[str, Any]:
             new.thermostat.target_c = body.target_c
     await home.update_settings(new)
     return home.evaluate_thermostat()
+
+
+@app.get("/api/home/rooms")
+async def get_home_rooms() -> dict[str, Any]:
+    return home.rooms.snapshot()
+
+
+@app.patch("/api/home/rooms/{room_id}")
+async def patch_home_room(room_id: str, body: RoomUpdateIn) -> dict[str, Any]:
+    """Lumină, climat și jaluzele pentru o cameră; camera cu hardware comandă releul și termostatul."""
+    try:
+        return await home.rooms.update_room(room_id, body)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Cameră necunoscută.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@app.post("/api/home/vacuum")
+async def post_home_vacuum(body: VacuumCommandIn) -> dict[str, Any]:
+    """Robotul de aspirare (simulat): pornire pe camere, pauză, continuare, întoarcere la stație."""
+    try:
+        return await home.rooms.command(body)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Cameră necunoscută: {exc.args[0]}") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
 @app.post("/api/access/code/verify")

@@ -19,6 +19,7 @@ import httpx
 from edgeguard.config import logger, utc_now_iso
 from edgeguard.meds import MedicationService
 from edgeguard.models import HomeSettingsIn
+from edgeguard.rooms import RoomsController
 from edgeguard.store import SQLiteStore
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -344,6 +345,7 @@ class HomeController:
         self._pir_seen_since_sample = False
         self._ventilation_last_fired_mono: float | None = None
         self.meds = MedicationService(self, store)
+        self.rooms = RoomsController(self, store)
 
     # ------------------------------------------------------------------ setări
     async def load(self) -> None:
@@ -356,6 +358,7 @@ class HomeController:
         cached = await self.store.kv_get(WEATHER_CACHE_KEY)
         if isinstance(cached, dict):
             self.weather = cached
+        await self.rooms.load()
         self.evaluate_thermostat()
 
     def settings_dict(self) -> dict[str, Any]:
@@ -706,6 +709,7 @@ class HomeController:
             "comfort": {**self.settings.comfort.model_dump(), "active": list(self.comfort_active)},
             "weather": weather_compact,
             "weather_error": self.weather_error,
+            "rooms": self.rooms.snapshot(),
             # Detaliile medicamentelor doar pentru vârstnic/admin; pe ecranul comun doar mementoul generic.
             "meds": await self._meds_for_session(),
             "meds_alert": await self.meds.alert_view(),

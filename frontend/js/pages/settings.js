@@ -3,7 +3,7 @@ import { api, live } from '../api.js';
 import { lockNow } from '../access.js';
 import { icon } from '../icons.js';
 import { osk } from '../keyboard.js';
-import { homeSettings } from '../settings-store.js';
+import { display, homeSettings } from '../settings-store.js';
 import { $, confirmModal, esc, guard, openModal, relTime, selectHtml, switchHtml, toast } from '../ui.js';
 
 const TIMEZONES = ['Europe/Bucharest', 'Europe/Chisinau', 'Europe/London', 'Europe/Berlin', 'Europe/Rome', 'Europe/Madrid', 'UTC'];
@@ -111,7 +111,11 @@ export default {
         <div class="setting-row" style="margin-top:6px"><div class="label"><div class="t">Fus orar</div><div class="d">Folosit de programul eco și mementouri</div></div>
           ${selectHtml('tz', TIMEZONES.map((t) => [t, t]), st.timezone)}</div>
         <div class="setting-row"><div class="label"><div class="t">Tastatură pe ecran</div><div class="d">Pentru ecranul tactil fără tastatură fizică</div></div>
-          <button data-a="osk">${switchHtml(osk.enabled, 'dark')}</button></div>`;
+          <button data-a="osk">${switchHtml(osk.enabled, 'dark')}</button></div>
+        <div class="setting-row"><div class="label"><div class="t">Temă</div><div class="d">Automat: luminoasă între răsărit și apus, întunecată noaptea</div></div>
+          <div class="seg">${[['auto', 'Automat'], ['day', 'Zi'], ['night', 'Noapte']].map(([id, l]) => `<button data-theme="${id}" class="${display.theme === id ? 'active' : ''}">${l}</button>`).join('')}</div></div>
+        <div class="setting-row"><div class="label"><div class="t">Efecte de sticlă reduse</div><div class="d">Fără blur în spatele cardurilor — mai fluid pe Raspberry Pi</div></div>
+          <button data-a="lowfx">${switchHtml(display.lowfx, 'dark')}</button></div>`;
     }
 
     function renderSensors() {
@@ -143,6 +147,8 @@ export default {
     }
 
     root.addEventListener('click', async (e) => {
+      const th = e.target.closest('[data-theme]')?.dataset.theme;
+      if (th) { display.theme = th; renderRoom(); return; }
       try {
         const rv = e.target.closest('[data-revoke]');
         if (rv && await confirmModal('Dezasociezi telefonul?', `„${rv.dataset.label}” nu va mai putea deschide panoul. Pentru a-l folosi din nou trebuie asociat iar.`, 'Dezasociază', true)) {
@@ -172,6 +178,7 @@ export default {
           await guard(homeSettings.save((st) => { st.room_name = name; }), 'Nume salvat');
         }
         if (a === 'osk') { osk.enabled = !osk.enabled; renderRoom(); }
+        if (a === 'lowfx') { display.lowfx = !display.lowfx; renderRoom(); }
         if (a === 'pair') pairModal();
       } catch { /* toast afișat */ }
     });

@@ -1,12 +1,20 @@
 <!doctype html>
-<html lang="ro">
+<html lang="ro" translate="no">
 <head>
   <meta charset="utf-8" />
+  <meta name="google" content="notranslate" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>EdgeGuard · Panou Smart Home</title>
   <link rel="manifest" href="m/manifest.json" />
   <meta name="theme-color" content="#141519" />
   <link rel="stylesheet" href="css/app.css" />
+  <script>
+    // Tema înainte de prima randare (fără „flash"); app.js o recalculează apoi după răsărit/apus.
+    (function () {
+      var t = localStorage.getItem('edgeguard.theme'), h = new Date().getHours();
+      document.documentElement.dataset.theme = t === 'day' || t === 'night' ? t : (h >= 7 && h < 20 ? 'day' : 'night');
+    })();
+  </script>
 </head>
 <body>
   <div id="viewport">

@@ -215,12 +215,12 @@ export function barChartSvg({ values, labels, selected, unit = '', min = null, m
   for (let i = 0; i <= 4; i++) {
     const y = padT + (innerH * i) / 4;
     const v = hi - (span * i) / 4;
-    grid += `<line x1="${padL}" x2="${w - padR}" y1="${y}" y2="${y}" stroke="rgba(255,255,255,.05)"/>`;
-    grid += `<text x="${padL - 6}" y="${y + 3}" fill="#5d6069" font-size="7" text-anchor="end">${Math.round(v * 10) / 10}</text>`;
+    grid += `<line x1="${padL}" x2="${w - padR}" y1="${y}" y2="${y}" style="stroke:rgba(var(--tint),.08)"/>`;
+    grid += `<text x="${padL - 6}" y="${y + 3}" style="fill:rgba(var(--tint),.55)" font-size="8" text-anchor="end">${Math.round(v * 10) / 10}</text>`;
   }
   for (let i = 0; i <= n; i++) {
     const x = padL + slot * i;
-    grid += `<line x1="${x}" x2="${x}" y1="${padT}" y2="${h - padB}" stroke="rgba(255,255,255,.035)"/>`;
+    grid += `<line x1="${x}" x2="${x}" y1="${padT}" y2="${h - padB}" style="stroke:rgba(var(--tint),.05)"/>`;
   }
   let bars = '';
   let tip = '';
@@ -236,8 +236,8 @@ export function barChartSvg({ values, labels, selected, unit = '', min = null, m
       if (sel) {
         const label = `${Math.round(v * 10) / 10}${unit}`;
         const tw = label.length * 5.4 + 16;
-        tip = `<g><rect x="${cx - tw / 2}" y="${Math.max(2, y - 22)}" width="${tw}" height="16" rx="5" fill="#33353d"/>
-          <text x="${cx}" y="${Math.max(2, y - 22) + 11}" fill="#fff" font-size="8" font-weight="600" text-anchor="middle">${esc(label)}</text></g>`;
+        tip = `<g><rect x="${cx - tw / 2}" y="${Math.max(2, y - 22)}" width="${tw}" height="16" rx="8" style="fill:var(--solid)"/>
+          <text x="${cx}" y="${Math.max(2, y - 22) + 11}" style="fill:var(--text)" font-size="8" font-weight="600" text-anchor="middle">${esc(label)}</text></g>`;
       }
     }
     bars += `<rect data-i="${i}" x="${cx - slot / 2}" y="0" width="${slot}" height="${h}" fill="transparent"/>`;
@@ -246,7 +246,7 @@ export function barChartSvg({ values, labels, selected, unit = '', min = null, m
   });
   return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
     <defs><linearGradient id="barShine" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
-    <rect x="0" y="${h - padB + 4}" width="${w}" height="${padB}" fill="rgba(255,255,255,.025)"/>
+    <rect x="0" y="${h - padB + 4}" width="${w}" height="${padB}" style="fill:rgba(var(--tint),.03)"/>
     ${grid}${bars}${tip}</svg>`;
 }
 
@@ -265,7 +265,7 @@ export function lineChartSvg({ series, xLabels = [], band = null, w = 600, h = 1
   let out = '';
   for (let i = 0; i <= 4; i++) {
     const v = lo + ((hi - lo) * i) / 4;
-    out += `<line x1="${padL}" x2="${w - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="rgba(255,255,255,.05)"/>`;
+    out += `<line x1="${padL}" x2="${w - padR}" y1="${Y(v)}" y2="${Y(v)}" style="stroke:rgba(var(--tint),.08)"/>`;
     out += `<text x="${padL - 6}" y="${Y(v) + 3}" fill="#5d6069" font-size="9" text-anchor="end">${Math.round(v)}</text>`;
   }
   if (band) {
@@ -325,11 +325,11 @@ export function dialSvg(target, current, size = 214) {
     const major = i % 15 === 0;
     const [x0, y0] = polar(c, c, rTicks, deg);
     const [x1, y1] = polar(c, c, rTicks - (major ? 9 : 5), deg);
-    ticks += `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y1}" stroke="${major ? '#6b6e77' : '#3b3d45'}" stroke-width="${major ? 1.6 : 1}" stroke-linecap="round"/>`;
+    ticks += `<line x1="${x0}" y1="${y0}" x2="${x1}" y2="${y1}" style="stroke:rgba(var(--tint),${major ? '.5' : '.2'})" stroke-width="${major ? 1.6 : 1}" stroke-linecap="round"/>`;
   }
   const lbl = (v, dx, dy) => {
     const [x, y] = polar(c, c, rTicks + 10, valToDeg(v));
-    return `<text x="${x + dx}" y="${y + dy}" fill="#6b6e77" font-size="8.5" text-anchor="middle">${v}°</text>`;
+    return `<text x="${x + dx}" y="${y + dy}" style="fill:rgba(var(--tint),.6)" font-size="8.5" text-anchor="middle">${v}°</text>`;
   };
   const dStart = A0 + 90;
   const dTarget = valToDeg(target);
@@ -337,7 +337,7 @@ export function dialSvg(target, current, size = 214) {
   let curMark = '';
   if (isNum(current)) {
     const [mx, my] = polar(c, c, rArc + 11, valToDeg(current));
-    curMark = `<circle cx="${mx}" cy="${my}" r="3" fill="#fff" opacity=".85"/>`;
+    curMark = `<circle cx="${mx}" cy="${my}" r="3" style="fill:var(--text)" opacity=".85"/>`;
   }
   return `<svg viewBox="-12 -12 ${size + 24} ${size + 24}">
     <defs>
@@ -345,18 +345,19 @@ export function dialSvg(target, current, size = 214) {
         <stop offset="0" stop-color="#27d7c7"/><stop offset=".35" stop-color="#23b4ff"/>
         <stop offset=".7" stop-color="#9a4dff"/><stop offset="1" stop-color="#ff3f81"/>
       </linearGradient>
-      <radialGradient id="knob" cx=".45" cy=".35" r=".75"><stop offset="0" stop-color="#3a3c44"/><stop offset="1" stop-color="#1a1b20"/></radialGradient>
+      <radialGradient id="knob" cx=".4" cy=".25" r=".85"><stop offset="0" stop-color="#fff" stop-opacity=".26"/><stop offset=".6" stop-color="#fff" stop-opacity=".07"/><stop offset="1" stop-color="#fff" stop-opacity=".02"/></radialGradient>
+      <linearGradient id="knobRim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".6"/><stop offset=".5" stop-color="#fff" stop-opacity=".05"/><stop offset="1" stop-color="#fff" stop-opacity=".2"/></linearGradient>
       <filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="4"/></filter>
     </defs>
     ${ticks}
     ${lbl(10, -6, 4)}${lbl(20, 0, -2)}${lbl(30, 6, 4)}
-    <path d="${arcPath(c, c, rArc, dStart, dStart + SWEEP)}" stroke="#2c2e35" stroke-width="9" fill="none" stroke-linecap="round"/>
+    <path d="${arcPath(c, c, rArc, dStart, dStart + SWEEP)}" style="stroke:rgba(var(--tint),.12)" stroke-width="9" fill="none" stroke-linecap="round"/>
     <path d="${arcPath(c, c, rArc, dStart, Math.max(dStart + 0.5, dTarget))}" stroke="url(#dialGrad)" stroke-width="9" fill="none" stroke-linecap="round" filter="url(#glow)" opacity=".7"/>
     <path d="${arcPath(c, c, rArc, dStart, Math.max(dStart + 0.5, dTarget))}" stroke="url(#dialGrad)" stroke-width="9" fill="none" stroke-linecap="round"/>
     ${curMark}
-    <circle cx="${c}" cy="${c}" r="${rArc - 16}" fill="url(#knob)" stroke="rgba(255,255,255,.06)"/>
-    <circle cx="${c}" cy="${c}" r="${rArc - 16}" fill="none" stroke="#000" stroke-opacity=".35" stroke-width="6" transform="translate(2 4)" opacity=".4"/>
-    <circle cx="${hx}" cy="${hy}" r="9" fill="#fff" stroke="#1b1c21" stroke-width="3"/>
+    <circle cx="${c}" cy="${c + 4}" r="${rArc - 16}" fill="#000" opacity=".18"/>
+    <circle cx="${c}" cy="${c}" r="${rArc - 16}" fill="url(#knob)" stroke="url(#knobRim)" stroke-width="1.2"/>
+    <circle cx="${hx}" cy="${hy}" r="10" fill="#fff" stroke="rgba(0,0,0,.25)" stroke-width="1"/>
   </svg>`;
 }
 

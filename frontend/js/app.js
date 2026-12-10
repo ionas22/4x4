@@ -3,10 +3,11 @@ import { api, live } from './api.js';
 import { can, canMeds, currentAccess, initActivityPing, isDevice, LEVEL_NAMES, lockNow, MEDS_LOCKED_MSG, openUnlock } from './access.js';
 import { icon } from './icons.js';
 import { osk } from './keyboard.js';
-import { homeSettings } from './settings-store.js';
+import { display, homeSettings } from './settings-store.js';
 import { $, confirmModal, esc, guard, openModal, ruleLabel, setTimezone, toast } from './ui.js';
 
 import dashboard from './pages/dashboard.js';
+import floorplan from './pages/floorplan.js';
 import climate from './pages/climate.js';
 import weather from './pages/weather.js';
 import alerts from './pages/alerts.js';
@@ -16,10 +17,11 @@ import cards from './pages/cards.js';
 import senior from './pages/senior.js';
 import camera from './pages/camera.js';
 
-const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards, medicamente: senior, camera };
+const PAGES = { acasa: dashboard, casa: floorplan, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards, medicamente: senior, camera };
 // [id, pictogramă, etichetă, nivel minim, doar pe telefon]
 const NAV = [
   ['acasa', 'home', 'Acasă', 'guest'],
+  ['casa', 'floorplan', 'Planul casei', 'guest'],
   ['camera', 'camera', 'Cameră', 'camera', true],
   ['medicamente', 'pill', 'Medicamente', 'meds'],
   ['climat', 'thermo', 'Climat', 'user'],
@@ -42,6 +44,8 @@ const pageEl = $('#page');
 const sidebar = $('#sidebar');
 let current = null;
 let currentId = null;
+
+display.apply();
 
 // ------------------------------------------------------------ Scalare 5:3
 function fit() {
@@ -141,7 +145,7 @@ function openSessionMenu() {
     <h3>${esc(acc.session?.label || LEVEL_NAMES[acc.level])}</h3>
     <div class="small muted" style="line-height:1.5">${acc.setup_mode
       ? 'Mod configurare: nu există încă nicio cartelă de administrator, deci panoul este deschis complet. Înrolează o cartelă în Setări → Cartele RFID.'
-      : `Nivel: <b style="color:#fff">${esc(LEVEL_NAMES[acc.level])}</b>${mins != null ? ` · se blochează automat în ${mins} min fără activitate` : ''}.`}</div>
+      : `Nivel: <b style="color:var(--text)">${esc(LEVEL_NAMES[acc.level])}</b>${mins != null ? ` · se blochează automat în ${mins} min fără activitate` : ''}.`}</div>
     <div class="foot">
       <button class="btn ghost" data-a="close">Închide</button>
       ${acc.setup_mode ? '<button class="btn primary" data-a="cards">Cartele RFID</button>' : `<button class="btn accent" data-a="lock">${icon('lock')}Blochează acum</button>`}
@@ -253,6 +257,7 @@ let lastEventId = null;
 let lastSessionKey = null;
 function handleState(s) {
   if (s?.home?.timezone) setTimezone(s.home.timezone);
+  display.updateSun(s);
   updateSidebar(s);
 
   // Vârstnicul care intră cu PIN-ul lui ajunge direct la medicamentele lui.

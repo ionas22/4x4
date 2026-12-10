@@ -186,6 +186,27 @@ class ThermostatQuickIn(BaseModel):
     target_c: float | None = Field(default=None, ge=5.0, le=35.0)
 
 
+class RoomUpdateIn(BaseModel):
+    """Modificări parțiale pentru o cameră din planul casei."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    light_on: bool | None = None
+    brightness: int | None = Field(default=None, ge=1, le=100)
+    tone: Literal["warm", "neutral", "cool"] | None = None
+    climate_on: bool | None = None
+    target_c: float | None = Field(default=None, ge=5.0, le=35.0)
+    blinds_pct: int | None = Field(default=None, ge=0, le=100)
+
+
+class VacuumCommandIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["start", "pause", "resume", "dock"]
+    rooms: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    mode: Literal["eco", "standard", "turbo"] | None = None
+
+
 class PinIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
