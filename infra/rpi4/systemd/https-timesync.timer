@@ -1,0 +1,10 @@
+[Unit]
+Description=EdgeGuard: sincronizare oră prin HTTPS la pornire și la fiecare 30 de minute
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

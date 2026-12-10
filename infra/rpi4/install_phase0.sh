@@ -135,6 +135,12 @@ done
 
 systemctl daemon-reload
 systemctl enable --now wlan0-powersave.service
+# Ceas fără RTC + rețele care blochează NTP: sincronizare oră prin HTTPS (la pornire și la 30 min)
+install -o root -g root -m 755 "${SCRIPT_DIR}/https_timesync.sh" /opt/edge_guard/https_timesync.sh
+install -o root -g root -m 644 "${SCRIPT_DIR}/systemd/https-timesync.service" /etc/systemd/system/https-timesync.service
+install -o root -g root -m 644 "${SCRIPT_DIR}/systemd/https-timesync.timer" /etc/systemd/system/https-timesync.timer
+systemctl daemon-reload
+systemctl enable --now https-timesync.timer
 systemctl enable edge-core.service edge-vision.service
 if [[ "${ENABLE_SERIAL_BRIDGE}" == "true" && -f /etc/systemd/system/edge-serial-bridge.service ]]; then
   systemctl enable edge-serial-bridge.service

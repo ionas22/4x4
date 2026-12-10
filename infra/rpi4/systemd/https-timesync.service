@@ -1,0 +1,8 @@
+[Unit]
+Description=EdgeGuard: sincronizare oră prin HTTPS (rețeaua blochează NTP)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/edge_guard/https_timesync.sh
