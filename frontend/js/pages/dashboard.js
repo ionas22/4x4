@@ -53,7 +53,7 @@ export default {
         <div class="home-tabs glass" id="d-tabs">
           ${SCREENS.map(([id, ic, l], i) => `<button data-screen="${i}">${icon(ic)}${l}</button>`).join('')}
         </div>
-        <div class="theme-sw glass" id="d-theme">${THEME_OPTS.map(([id, ic, l]) => `<button data-theme="${id}" title="${l}" aria-label="Temă: ${l}">${icon(ic)}</button>`).join('')}</div>
+        <div class="theme-sw glass" id="d-theme">${THEME_OPTS.map(([id, ic, l]) => `<button data-set-theme="${id}" title="${l}" aria-label="Temă: ${l}">${icon(ic)}</button>`).join('')}</div>
         <div class="home-clock" id="d-clock">--:--</div>
       </header>
 
@@ -142,13 +142,13 @@ export default {
     const pager = $('#d-pager', root);
     // Comutatorul de temă (preferință a acestui ecran)
     const themeSw = $('#d-theme', root);
-    const renderTheme = () => themeSw.querySelectorAll('[data-theme]').forEach((b) => b.classList.toggle('active', b.dataset.theme === display.theme));
+    const renderTheme = () => themeSw.querySelectorAll('[data-set-theme]').forEach((b) => b.classList.toggle('active', b.dataset.setTheme === display.theme));
     themeSw.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-theme]');
+      const b = e.target.closest('[data-set-theme]');
       if (!b) return;
-      display.theme = b.dataset.theme;
+      display.theme = b.dataset.setTheme;
       renderTheme();
-      toast(b.dataset.theme === 'auto' ? `Temă automată: acum ${display.resolvedTheme === 'day' ? 'zi' : 'noapte'}` : `Temă de ${b.dataset.theme === 'day' ? 'zi' : 'noapte'}`, 'ok', 1800);
+      toast(b.dataset.setTheme === 'auto' ? `Temă automată: acum ${display.resolvedTheme === 'day' ? 'zi' : 'noapte'}` : `Temă de ${b.dataset.setTheme === 'day' ? 'zi' : 'noapte'}`, 'ok', 1800);
     });
     renderTheme();
 

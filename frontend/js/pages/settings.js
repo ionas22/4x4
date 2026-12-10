@@ -113,7 +113,7 @@ export default {
         <div class="setting-row"><div class="label"><div class="t">Tastatură pe ecran</div><div class="d">Pentru ecranul tactil fără tastatură fizică</div></div>
           <button data-a="osk">${switchHtml(osk.enabled, 'dark')}</button></div>
         <div class="setting-row"><div class="label"><div class="t">Temă</div><div class="d">Automat: luminoasă între răsărit și apus, întunecată noaptea</div></div>
-          <div class="seg">${[['auto', 'Automat'], ['day', 'Zi'], ['night', 'Noapte']].map(([id, l]) => `<button data-theme="${id}" class="${display.theme === id ? 'active' : ''}">${l}</button>`).join('')}</div></div>
+          <div class="seg">${[['auto', 'Automat'], ['day', 'Zi'], ['night', 'Noapte']].map(([id, l]) => `<button data-set-theme="${id}" class="${display.theme === id ? 'active' : ''}">${l}</button>`).join('')}</div></div>
         <div class="setting-row"><div class="label"><div class="t">Efecte de sticlă reduse</div><div class="d">Fără blur în spatele cardurilor — mai fluid pe Raspberry Pi</div></div>
           <button data-a="lowfx">${switchHtml(display.lowfx, 'dark')}</button></div>`;
     }
@@ -147,7 +147,7 @@ export default {
     }
 
     root.addEventListener('click', async (e) => {
-      const th = e.target.closest('[data-theme]')?.dataset.theme;
+      const th = e.target.closest('[data-set-theme]')?.dataset.setTheme;
       if (th) { display.theme = th; renderRoom(); return; }
       try {
         const rv = e.target.closest('[data-revoke]');
