@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+import subprocess
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -28,9 +30,125 @@ if TYPE_CHECKING:
 # =============================================================================
 
 
+RPI_THERMAL_ZONE_PATH = Path("/sys/class/thermal/thermal_zone0/temp")
+RPI_THERMAL_CHECK_INTERVAL_SEC = 30.0
+
+
+def read_rpi_thermal_status() -> tuple[float | None, int | None]:
+    """Citește sincron temperatura CPU și flag-urile vcgencmd; degradează silențios la (None, None)."""
+    cpu_temp_c: float | None = None
+    try:
+        raw_temp = RPI_THERMAL_ZONE_PATH.read_text(encoding="utf-8").strip()
+        if raw_temp:
+            cpu_temp_c = float(raw_temp) / 1000.0
+    except (OSError, ValueError):
+        cpu_temp_c = None
+
+    throttled_flags: int | None = None
+    try:
+        proc = subprocess.run(
+            ["vcgencmd", "get_throttled"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode == 0 and "=" in proc.stdout:
+            throttled_flags = int(proc.stdout.split("=", 1)[1].strip(), 16)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        throttled_flags = None
+
+    return cpu_temp_c, throttled_flags
+
+
+async def check_rpi_power_thermal(hub: EdgeGuardHub, now_mono: float) -> bool:
+    """Mecanică #30: avertisment de diagnostic RPi4 pe throttling/subtensiune sau temperatură CPU critică."""
+    cpu_temp_c, throttled_flags = await asyncio.to_thread(read_rpi_thermal_status)
+    ambient = hub.sensors.get("temp_c")
+
+    active_throttle = throttled_flags is not None and (throttled_flags & 0x7) != 0
+    high_temp = cpu_temp_c is not None and cpu_temp_c >= 78.0
+    high_delta = (
+        cpu_temp_c is not None
+        and ambient is not None
+        and (cpu_temp_c - float(ambient)) >= 50.0
+    )
+    if not (active_throttle or high_temp or high_delta):
+        return False
+
+    temp_rounded = round(cpu_temp_c, 1) if cpu_temp_c is not None else None
+    throttled_hex = hex(throttled_flags) if throttled_flags is not None else None
+    msg = (
+        f"Alertă diagnostic RPi4 (alimentare/termic): "
+        f"CPU={temp_rounded}°C, throttled={throttled_hex}"
+        + (f", ambient={ambient}°C." if ambient is not None else ".")
+    )
+    return await hub._emit_diagnostic_warning(
+        rule="rpi_power_thermal",
+        message=msg,
+        now_mono=now_mono,
+        cooldown_sec=900.0,
+        details={
+            "cpu_temp_c": temp_rounded,
+            "throttled_hex": throttled_hex,
+            "ambient_temp_c": ambient,
+        },
+    )
+
+
+def kiosk_ws_count(hub: EdgeGuardHub) -> int:
+    """Doar ecranul din casă contează: socket-urile telefoanelor asociate (cu sesiune de dispozitiv) se ignoră."""
+    ws_access = getattr(hub, "ws_access", {}) or {}
+    return sum(1 for ws in hub.ws_clients if ws_access.get(ws) is None)
+
+
+async def check_kiosk_ws_escalation(hub: EdgeGuardHub, now_mono: float) -> bool:
+    """Mecanică #38: escaladează pe Telegram (priority=3) dacă alarma e activă fără client Kiosk WS conectat."""
+    if (
+        not hub.alarm_active
+        or hub.alarm_acknowledged
+        or hub._alarm_started_mono is None
+        or kiosk_ws_count(hub) != 0
+    ):
+        return False
+
+    grace_sec = 5.0 if hub.demo_mode else 15.0
+    elapsed = now_mono - hub._alarm_started_mono
+    if elapsed < grace_sec:
+        return False
+
+    if not hub._can_fire_rule("kiosk_ws_disconnected", now_mono, cooldown_sec=300.0):
+        return False
+
+    hub.rule_last_fired_mono["kiosk_ws_disconnected"] = now_mono
+    msg = (
+        f"Panou Kiosk WS deconectat în timpul alarmei active "
+        f"(neconfirmată de {int(elapsed)}s, 0 clienți WS) — escaladare Telegram."
+    )
+    await hub.store.insert_event(
+        rule="kiosk_ws_disconnected",
+        severity="warning",
+        message=msg,
+        acknowledged=False,
+        details={
+            "elapsed_sec": round(elapsed, 1),
+            "grace_sec": grace_sec,
+            "active_rules": sorted(hub.active_rules),
+        },
+    )
+    outbox_msg = (
+        f"[EdgeGuard · {hub.active_profile.upper()} · CRITICAL] "
+        f"kiosk_ws_disconnected: {msg}"
+    )
+    await hub.store.enqueue_outbox(outbox_msg, None, priority=3)
+    hub.outbox_wakeup_event.set()
+    return True
+
+
 async def monitor_watchdog_and_inactivity_loop(
     hub: EdgeGuardHub, stop_event: asyncio.Event
 ) -> None:
+    last_thermal_check_mono: float | None = None
     while not stop_event.is_set():
         now_mono = time.monotonic()
 
@@ -90,6 +208,19 @@ async def monitor_watchdog_and_inactivity_loop(
                     )
                     await hub.broadcast_state()
 
+        # 3. Mecanică #30: monitorizare termică / subtensiune RPi4 la fiecare 30s
+        if (
+            last_thermal_check_mono is None
+            or (now_mono - last_thermal_check_mono) >= RPI_THERMAL_CHECK_INTERVAL_SEC
+        ):
+            last_thermal_check_mono = now_mono
+            if await check_rpi_power_thermal(hub, now_mono):
+                await hub.broadcast_state()
+
+        # 4. Mecanică #38: escaladare la absență client Kiosk WS în timpul alarmei active
+        if await check_kiosk_ws_escalation(hub, now_mono):
+            await hub.broadcast_state()
+
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=1.0)
         except asyncio.TimeoutError:
@@ -131,6 +262,7 @@ async def active_net_probe_loop(hub: EdgeGuardHub, stop_event: asyncio.Event) ->
             await hub.broadcast_state()
         elif prev and not is_online:
             logger.warning("Net Probe: ONLINE -> OFFLINE (alertele rămân în coada alert_outbox).")
+            hub._last_uplink_drop_mono = time.monotonic()
             hub.net_online_event.clear()
             await hub.broadcast_state()
 
@@ -215,6 +347,11 @@ async def compute_outbox_wait_timeout(hub: EdgeGuardHub) -> float:
     return min(candidates)
 
 
+STORM_WINDOW_SEC = 60.0
+STORM_PENDING_THRESHOLD = 5
+STORM_SLOW_CALL_SEC = 2.5
+
+
 async def alert_outbox_worker_loop(hub: EdgeGuardHub, stop_event: asyncio.Event) -> None:
     timeout = httpx.Timeout(connect=2.0, read=3.0, write=3.0, pool=2.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -226,16 +363,48 @@ async def alert_outbox_worker_loop(hub: EdgeGuardHub, stop_event: asyncio.Event)
             if hub.telegram_enabled and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and hub.uplink_online:
                 pending_rows = await hub.store.fetch_pending_outbox(limit=10)
                 max_retries = hub.outbox_max_retries()
+                storm_until = float(getattr(hub, "_outbox_storm_until_mono", 0.0))
+                if len(pending_rows) >= STORM_PENDING_THRESHOLD:
+                    now_mono = time.monotonic()
+                    if now_mono + STORM_WINDOW_SEC > storm_until:
+                        storm_until = now_mono + STORM_WINDOW_SEC
+                        hub._outbox_storm_until_mono = storm_until
+                        logger.warning(
+                            "Outbox storm-shedding activat/extins %.0fs (%d alerte pending).",
+                            STORM_WINDOW_SEC,
+                            len(pending_rows),
+                        )
+
                 for row in pending_rows:
                     if stop_event.is_set() or not hub.uplink_online:
                         break
                     row_id = int(row["id"])
                     retries = int(row["retry_count"])
+                    storm_until = float(getattr(hub, "_outbox_storm_until_mono", storm_until))
+                    row_priority = int(row.get("priority", 1))
+                    t0 = time.monotonic()
+                    if t0 < storm_until and row_priority < 3:
+                        effective_row: dict[str, Any] = {**row, "snapshot_path": None}
+                    else:
+                        effective_row = row
+
                     try:
-                        new_status, err = await hub._send_telegram_row(client, row)
+                        new_status, err = await hub._send_telegram_row(client, effective_row)
                     except httpx.HTTPError as exc:
                         new_status = "pending"
                         err = f"Network error: {type(exc).__name__}"
+
+                    call_end = time.monotonic()
+                    if err == "Telegram HTTP 429" or (call_end - t0) > STORM_SLOW_CALL_SEC:
+                        new_until = max(storm_until, call_end + STORM_WINDOW_SEC)
+                        storm_until = new_until
+                        hub._outbox_storm_until_mono = new_until
+                        logger.warning(
+                            "Outbox storm-shedding activat/extins %.0fs (err=%s, dur=%.2fs).",
+                            STORM_WINDOW_SEC,
+                            err,
+                            call_end - t0,
+                        )
 
                     if new_status == "sent":
                         hub._outbox_retry_due_mono.pop(row_id, None)

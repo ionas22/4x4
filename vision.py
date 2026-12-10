@@ -30,6 +30,7 @@ import os
 import queue
 import secrets
 import signal
+import subprocess
 import threading
 import time
 import urllib.error
@@ -119,6 +120,102 @@ MAX_HTTP_BODY_BYTES = 8192
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+# =============================================================================
+# RPi4 Thermal & Undervoltage Auto-Throttling (Mecanică #30, fără IPC)
+# =============================================================================
+
+THERMAL_ZONE_PATH = Path("/sys/class/thermal/thermal_zone0/temp")
+
+
+def read_cpu_temp_c() -> float | None:
+    """Citește temperatura CPU din sysfs (/1000.0); degradează silențios la None pe sisteme fără sysfs."""
+    try:
+        raw = THERMAL_ZONE_PATH.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        return float(raw) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def read_throttled_flags() -> int | None:
+    """Citește flag-urile vcgencmd get_throttled (timeout 1.0s); degradează silențios la None dacă lipsește."""
+    try:
+        proc = subprocess.run(
+            ["vcgencmd", "get_throttled"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode != 0 or "=" not in proc.stdout:
+            return None
+        hex_part = proc.stdout.split("=", 1)[1].strip()
+        return int(hex_part, 16)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+class ThermalGuard:
+    """Controlează FPS-ul de captură exclusiv prin sleep interval, cu histerezis termic (75°C / 68°C)."""
+
+    def __init__(
+        self,
+        normal_fps: float = TARGET_FPS,
+        degraded_fps: float = 1.5,
+        check_interval_sec: float = 15.0,
+    ) -> None:
+        self.normal_fps = float(normal_fps)
+        self.degraded_fps = float(degraded_fps)
+        self.check_interval_sec = float(check_interval_sec)
+        self.degraded: bool = False
+        self.effective_fps: float = self.normal_fps
+        self.cpu_temp_c: float | None = None
+        self.throttled_flags: int | None = None
+        self._last_check_mono: float | None = None
+
+    def poll(self, now_mono: float | None = None) -> float:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (
+            self._last_check_mono is not None
+            and (now - self._last_check_mono) < self.check_interval_sec
+        ):
+            return self.effective_fps
+
+        self._last_check_mono = now
+        temp_c = read_cpu_temp_c()
+        flags = read_throttled_flags()
+        self.cpu_temp_c = round(temp_c, 1) if temp_c is not None else None
+        self.throttled_flags = flags
+
+        active_throttle = flags is not None and (flags & 0x7) != 0
+        should_degrade = (temp_c is not None and temp_c >= 75.0) or active_throttle
+        can_recover = (temp_c is None or temp_c <= 68.0) and (
+            flags is None or (flags & 0x7) == 0
+        )
+
+        if not self.degraded and should_degrade:
+            self.degraded = True
+            self.effective_fps = self.degraded_fps
+            logger.warning(
+                "ThermalGuard DEGRADED -> %.1f FPS (cpu_temp_c=%s, throttled=%s).",
+                self.effective_fps,
+                self.cpu_temp_c,
+                hex(flags) if flags is not None else None,
+            )
+        elif self.degraded and can_recover:
+            self.degraded = False
+            self.effective_fps = self.normal_fps
+            logger.info(
+                "ThermalGuard RECOVERED -> %.1f FPS (cpu_temp_c=%s, throttled=%s).",
+                self.effective_fps,
+                self.cpu_temp_c,
+                hex(flags) if flags is not None else None,
+            )
+
+        return self.effective_fps
 
 
 # =============================================================================
@@ -361,7 +458,10 @@ class RoiMotionDetector:
 # =============================================================================
 
 
-def create_snapshot_handler(buffer: FrameBuffer) -> type[BaseHTTPRequestHandler]:
+def create_snapshot_handler(
+    buffer: FrameBuffer,
+    thermal_guard: ThermalGuard | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class SnapshotHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.debug("snapshot-http %s - " + fmt, self.address_string(), *args)
@@ -378,14 +478,16 @@ def create_snapshot_handler(buffer: FrameBuffer) -> type[BaseHTTPRequestHandler]
             route = self.path.split("?", 1)[0]
             if route == "/health":
                 frame, captured_at = buffer.get_copy()
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "has_frame": frame is not None,
-                        "last_frame_at": captured_at,
-                    },
-                )
+                health_payload: dict[str, Any] = {
+                    "ok": True,
+                    "has_frame": frame is not None,
+                    "last_frame_at": captured_at,
+                }
+                if thermal_guard is not None:
+                    health_payload["thermal_degraded"] = thermal_guard.degraded
+                    health_payload["effective_fps"] = thermal_guard.effective_fps
+                    health_payload["cpu_temp_c"] = thermal_guard.cpu_temp_c
+                self._send_json(200, health_payload)
                 return
             if route == "/latest.jpg":
                 frame, _captured_at = buffer.get_copy()
@@ -456,6 +558,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     frame_buffer = FrameBuffer()
+    thermal_guard = ThermalGuard()
     detector = RoiMotionDetector()
     poster = VisionPoster(HUB_VISION_URL, EDGE_API_KEY, stop_event)
     poster.start()
@@ -463,7 +566,7 @@ def main() -> int:
     # Pornește micro-serverul HTTP pe 127.0.0.1:8001 într-un thread dedicat
     http_server = ThreadingHTTPServer(
         (SNAPSHOT_BIND_HOST, SNAPSHOT_BIND_PORT),
-        create_snapshot_handler(frame_buffer),
+        create_snapshot_handler(frame_buffer, thermal_guard=thermal_guard),
     )
     http_thread = threading.Thread(
         target=http_server.serve_forever,
@@ -536,8 +639,9 @@ def main() -> int:
                 last_sent_state = current_state
                 last_post_mono = now_mono
 
+            frame_interval = 1.0 / max(0.1, thermal_guard.poll())
             elapsed = time.monotonic() - loop_start
-            sleep_for = FRAME_INTERVAL_SEC - elapsed
+            sleep_for = frame_interval - elapsed
             if sleep_for > 0:
                 stop_event.wait(sleep_for)
 

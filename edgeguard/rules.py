@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import statistics
 import tempfile
 import threading
 import time
@@ -87,6 +88,7 @@ class EdgeGuardHub:
         self.alarm_level: Literal["ok", "warning", "critical"] = "ok"
         self.active_rules: set[str] = set()
         self.alarm_acknowledged: bool = True
+        self._alarm_started_mono: float | None = None
         self.relay_active: bool = False
         self.relay_source: Literal["auto", "manual", "fail_safe"] = "auto"
         self.relay_updated_at: str = utc_now_iso()
@@ -110,6 +112,17 @@ class EdgeGuardHub:
 
         # Scadențe retry outbox în memorie (time.monotonic()) pentru trezire precisă a worker-ului
         self._outbox_retry_due_mono: dict[int, float] = {}
+        # Fereastră storm-shedding outbox (time.monotonic()): degradare text-only pentru warning/info
+        self._outbox_storm_until_mono: float = 0.0
+
+        # Diagnostic hardware #27 (Relay-Induced Rail Sag) & #35 (Brownout Recurent), exclusiv time.monotonic()
+        self._last_relay_transition_mono: float | None = None
+        self._prev_mq_warming_up: bool | None = None
+        self._prev_gas_raw: int | None = None
+        self._prev_hw_relay: bool | None = None
+        self._rail_sag_mask_until_mono: float = 0.0
+        self._brownout_events_mono: list[float] = []
+        self._last_uplink_drop_mono: float | None = None
 
         # RFID CareLedger tracking (distinct from alarms)
         self.last_rfid_seen_mono: dict[str, float] = {}
@@ -378,9 +391,44 @@ class EdgeGuardHub:
             f"[EdgeGuard · {self.active_profile.upper()} · {severity.upper()}] "
             f"{rule}: {message}"
         )
-        await self.store.enqueue_outbox(outbox_msg, snapshot_path)
+        priority_map = {"critical": 3, "warning": 2, "info": 1}
+        priority = priority_map.get(severity, 1)
+        await self.store.enqueue_outbox(outbox_msg, snapshot_path, priority=priority)
         self.outbox_wakeup_event.set()
         await self.broadcast_state()
+
+    def _mark_relay_transition(self, now_mono: float | None = None) -> None:
+        self._last_relay_transition_mono = time.monotonic() if now_mono is None else now_mono
+
+    async def _emit_diagnostic_warning(
+        self,
+        *,
+        rule: str,
+        message: str,
+        now_mono: float,
+        cooldown_sec: float,
+        details: dict[str, Any] | None = None,
+    ) -> bool:
+        """Emite un avertisment de diagnostic hardware fără a activa alarma sau releul."""
+        if not self._can_fire_rule(rule, now_mono, cooldown_sec=cooldown_sec):
+            return False
+        self.rule_last_fired_mono[rule] = now_mono
+        await self.store.insert_event(
+            rule=rule,
+            severity="warning",
+            message=message,
+            acknowledged=False,
+            details=details,
+        )
+        self._spawn_bg_task(
+            self._dispatch_alert_side_effects(
+                rule=rule,
+                severity="warning",
+                message=message,
+                request_snapshot=False,
+            )
+        )
+        return True
 
     async def trigger_alert(
         self,
@@ -394,6 +442,8 @@ class EdgeGuardHub:
         details: dict[str, Any] | None = None,
     ) -> None:
         self.rule_last_fired_mono[rule] = now_mono
+        if not self.alarm_active:
+            self._alarm_started_mono = now_mono
         self.alarm_active = True
         self.alarm_acknowledged = False
         self.active_rules.add(rule)
@@ -409,6 +459,7 @@ class EdgeGuardHub:
                 self.relay_active = True
                 self.relay_source = "auto"
                 self.relay_updated_at = utc_now_iso()
+                self._mark_relay_transition(now_mono)
 
         await self.store.insert_event(
             rule=rule,
@@ -460,6 +511,7 @@ class EdgeGuardHub:
         if entry:
             # Card autorizat -> comandă one-shot UNLOCK:10000 către Arduino (fără a afecta CareLedger)
             self.pending_relay_cmd = "UNLOCK:10000"
+            self._mark_relay_transition(now_mono)
             # Doar cartelele înrolate în SQLite deblochează panoul (nu și cele demo din profiles.json)
             if db_card is not None and self.access is not None:
                 level = self.access.login_card(uid, role, label)
@@ -561,14 +613,101 @@ class EdgeGuardHub:
         if payload.pir and rules["inactivity_seconds"].get("reset_on_pir", True):
             self.last_activity_mono = now_mono
 
+        # Detecție tranziție releu hardware (pentru #27)
+        if (
+            payload.hw_relay is not None
+            and self._prev_hw_relay is not None
+            and payload.hw_relay != self._prev_hw_relay
+        ):
+            self._mark_relay_transition(now_mono)
+
+        # Mecanică #27 (Relay-Induced Rail Sag) — evaluată ÎNAINTE de gas_threshold
+        near_relay = (
+            self._last_relay_transition_mono is not None
+            and (now_mono - self._last_relay_transition_mono) <= 3.0
+        )
+        warmup_reset = self._prev_mq_warming_up is False and payload.mq_warming_up is True
+        gas_delta = abs(payload.gas_raw - self._prev_gas_raw) if self._prev_gas_raw is not None else 0
+        gas_jump = (
+            self._prev_gas_raw is not None
+            and gas_delta >= 25
+            and (gas_delta / max(1, self._prev_gas_raw)) > 0.15
+        )
+        if near_relay and (warmup_reset or gas_jump):
+            self._rail_sag_mask_until_mono = now_mono + 5.0
+            await self._emit_diagnostic_warning(
+                rule="relay_rail_sag",
+                message=(
+                    "Cădere de tensiune pe bara 5V (rail sag) indusă de comutarea releului"
+                    + (
+                        " — reset warm-up MQ-2 detectat."
+                        if warmup_reset
+                        else f" — salt MQ-2 {self._prev_gas_raw} -> {payload.gas_raw} (mascat 5s)."
+                    )
+                ),
+                now_mono=now_mono,
+                cooldown_sec=60.0,
+                details={
+                    "prev_gas_raw": self._prev_gas_raw,
+                    "gas_raw": payload.gas_raw,
+                    "gas_delta": gas_delta,
+                    "warmup_reset": warmup_reset,
+                    "gas_jump": gas_jump,
+                    "dt_since_relay_sec": (
+                        round(now_mono - self._last_relay_transition_mono, 2)
+                        if self._last_relay_transition_mono is not None
+                        else None
+                    ),
+                },
+            )
+
+        # Mecanică #35 (Instabilitate Rețea / Brownout Recurent)
+        if warmup_reset and not near_relay:
+            brownout_window_sec = 60.0 if self.demo_mode else 1800.0
+            self._brownout_events_mono.append(now_mono)
+            self._brownout_events_mono = [
+                ts for ts in self._brownout_events_mono if (now_mono - ts) <= brownout_window_sec
+            ]
+            correlated_drop = was_offline or (
+                self._last_uplink_drop_mono is not None
+                and (now_mono - self._last_uplink_drop_mono) <= 45.0
+            )
+            if correlated_drop or len(self._brownout_events_mono) >= 2:
+                await self._emit_diagnostic_warning(
+                    rule="power_brownout",
+                    message=(
+                        f"Instabilitate alimentare / brownout recurent detectat "
+                        f"({len(self._brownout_events_mono)} reset-uri MQ-2 în {int(brownout_window_sec)}s"
+                        + (", corelat cu pierdere rețea/nod)." if correlated_drop else ").")
+                    ),
+                    now_mono=now_mono,
+                    cooldown_sec=120.0,
+                    details={
+                        "brownout_count": len(self._brownout_events_mono),
+                        "window_sec": brownout_window_sec,
+                        "was_offline": was_offline,
+                        "correlated_drop": correlated_drop,
+                        "dt_since_uplink_drop_sec": (
+                            round(now_mono - self._last_uplink_drop_mono, 2)
+                            if self._last_uplink_drop_mono is not None
+                            else None
+                        ),
+                    },
+                )
+
         # Regula 1: gas_threshold (cu hysteresis și cooldown time.monotonic())
         gas_rule = rules["gas_threshold"]
         if gas_rule.get("enabled", True):
             threshold = self.current_gas_threshold()
             ignore_warmup = gas_rule.get("ignore_during_warmup", True) and payload.mq_warming_up
+            ignore_rail_sag = now_mono < self._rail_sag_mask_until_mono and not hw_gas_alarm
             if not ignore_warmup:
                 if payload.gas_raw >= threshold:
-                    if not self.gas_in_alarm_hysteresis and self._can_fire_rule("gas_threshold", now_mono):
+                    if (
+                        not ignore_rail_sag
+                        and not self.gas_in_alarm_hysteresis
+                        and self._can_fire_rule("gas_threshold", now_mono)
+                    ):
                         self.gas_in_alarm_hysteresis = True
                         await self.trigger_alert(
                             rule="gas_threshold",
@@ -612,6 +751,12 @@ class EdgeGuardHub:
         relay_cmd = self.pending_relay_cmd
         self.pending_relay_cmd = None
         await self.broadcast_state()
+
+        self._prev_mq_warming_up = payload.mq_warming_up
+        self._prev_gas_raw = payload.gas_raw
+        if payload.hw_relay is not None:
+            self._prev_hw_relay = payload.hw_relay
+
         return TelemetryOut(
             ok=True,
             alarm=self.alarm_active,
@@ -683,6 +828,11 @@ class EdgeGuardHub:
         )
 
     async def acknowledge(self) -> dict[str, Any]:
+        ack_latency_sec: float | None = None
+        if self._alarm_started_mono is not None:
+            ack_latency_sec = round(max(0.0, time.monotonic() - self._alarm_started_mono), 1)
+            self._alarm_started_mono = None
+
         self.alarm_active = False
         self.alarm_level = "ok"
         self.active_rules.clear()
@@ -693,6 +843,7 @@ class EdgeGuardHub:
             self.relay_active = False
             self.relay_source = "manual"
             self.relay_updated_at = utc_now_iso()
+            self._mark_relay_transition()
 
         cooldowns_reset = False
         if self.demo_mode:
@@ -710,6 +861,34 @@ class EdgeGuardHub:
             ),
             acknowledged=True,
         )
+
+        # Mecanică #38: profilare latență ACK (stocare ultimele 50 valori în kv_settings)
+        if ack_latency_sec is not None:
+            raw_prev = await self.store.kv_get("ack_latencies_sec")
+            prev_values = (
+                [float(v) for v in raw_prev if isinstance(v, (int, float))]
+                if isinstance(raw_prev, list)
+                else []
+            )
+            if len(prev_values) >= 5:
+                median_prev = float(statistics.median(prev_values))
+                if ack_latency_sec > max(60.0, 3.0 * median_prev):
+                    await self.store.insert_event(
+                        rule="ack_latency_anomaly",
+                        severity="info",
+                        message=(
+                            f"Latență neobișnuită la confirmare alarmă (ACK): "
+                            f"{ack_latency_sec:.1f}s (mediană anterioară {median_prev:.1f}s)."
+                        ),
+                        acknowledged=True,
+                        details={
+                            "latency_sec": ack_latency_sec,
+                            "median_sec": round(median_prev, 1),
+                        },
+                    )
+            updated_latencies = (prev_values + [ack_latency_sec])[-50:]
+            await self.store.kv_set("ack_latencies_sec", updated_latencies)
+
         await self.broadcast_state()
         return {
             "ok": True,
@@ -773,6 +952,7 @@ class EdgeGuardHub:
             self.relay_active = False
 
         self.pending_relay_cmd = cmd
+        self._mark_relay_transition()
         self.relay_source = "manual"
         self.relay_updated_at = utc_now_iso()
 

@@ -383,3 +383,54 @@ def test_vision_http_latest_jpg_ram_only_endpoint(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_vision_thermal_guard_hysteresis_and_throttled_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#30: ThermalGuard degradează la 1.5 FPS la 78°C sau 0x50005, păstrează histerezisul la 71°C și revine la TARGET_FPS la 65°C + 0x0."""
+    pytest.importorskip("cv2")
+    pytest.importorskip("numpy")
+    import vision
+
+    state: dict[str, Any] = {"temp": 55.0, "flags": 0x0}
+    monkeypatch.setattr(vision, "read_cpu_temp_c", lambda: state["temp"])
+    monkeypatch.setattr(vision, "read_throttled_flags", lambda: state["flags"])
+
+    guard = vision.ThermalGuard(normal_fps=vision.TARGET_FPS, degraded_fps=1.5, check_interval_sec=15.0)
+    assert guard.poll(now_mono=100.0) == vision.TARGET_FPS
+    assert guard.degraded is False
+
+    # 1. Temperatură 78°C -> degradează la 1.5 FPS
+    state["temp"] = 78.0
+    assert guard.poll(now_mono=115.0) == 1.5
+    assert guard.degraded is True
+    assert guard.cpu_temp_c == 78.0
+
+    # 2. Temperatură 71°C (> 68°C) -> rămâne degradat datorită histerezisului
+    state["temp"] = 71.0
+    assert guard.poll(now_mono=130.0) == 1.5
+    assert guard.degraded is True
+
+    # 3. Temperatură 65°C + flags 0x0 -> revine la TARGET_FPS
+    state["temp"] = 65.0
+    state["flags"] = 0x0
+    assert guard.poll(now_mono=145.0) == vision.TARGET_FPS
+    assert guard.degraded is False
+
+    # 4. Flag subtensiune/throttling 0x50005 chiar la temperatură scăzută -> 1.5 FPS
+    state["temp"] = 58.0
+    state["flags"] = 0x50005
+    assert guard.poll(now_mono=160.0) == 1.5
+    assert guard.degraded is True
+
+    # 5. În interiorul intervalului check_interval_sec (5s < 15s) nu re-citește senzorii
+    state["flags"] = 0x0
+    assert guard.poll(now_mono=165.0) == 1.5
+    assert guard.degraded is True
+
+    # 6. După check_interval_sec cu 65°C + 0x0 -> revine la TARGET_FPS
+    state["temp"] = 65.0
+    assert guard.poll(now_mono=176.0) == vision.TARGET_FPS
+    assert guard.degraded is False
+

@@ -230,3 +230,17 @@ async def test_websocket_state_is_per_screen(mobile_hub: Any) -> None:
         with pytest.raises(WebSocketDisconnect):
             with tc.websocket_connect("ws://testserver/ws") as ws:
                 ws.receive_json()
+
+
+def test_kiosk_escalation_ignores_phone_sockets() -> None:
+    """Un telefon conectat nu înlocuiește ecranul din casă la escaladarea „panou deconectat”."""
+    from types import SimpleNamespace
+
+    from edgeguard.workers import kiosk_ws_count
+
+    kiosk_ws, phone_ws = object(), object()
+    hub = SimpleNamespace(ws_clients={phone_ws}, ws_access={phone_ws: object()})
+    assert kiosk_ws_count(hub) == 0
+    hub.ws_clients.add(kiosk_ws)
+    hub.ws_access[kiosk_ws] = None
+    assert kiosk_ws_count(hub) == 1

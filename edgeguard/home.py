@@ -7,7 +7,9 @@ când uplink-ul (eth0/usb0) este online și păstrată în SQLite pentru afișar
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import datetime as dt
+import math
 import time
 from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -32,6 +34,9 @@ HISTORY_RETENTION_SEC = 14 * 24 * 3600
 CONTROL_LOOP_SEC = 10.0
 COMFORT_BREACH_GRACE_SEC = 120.0
 COMFORT_ALERT_COOLDOWN_SEC = 30 * 60.0
+VENTILATION_CHECK_INTERVAL_SEC = 10 * 60.0
+VENTILATION_ALERT_COOLDOWN_SEC = 6 * 3600.0
+NOCTURIA_LAST_CHECKED_KEY = "nocturia_last_checked_date"
 
 # Coduri WMO (Open-Meteo) -> (descriere RO, cheie pictogramă folosită de frontend)
 WMO_CODES: dict[int, tuple[str, str]] = {
@@ -177,6 +182,148 @@ def normalize_open_meteo(raw: dict[str, Any], location_name: str) -> dict[str, A
     }
 
 
+def evaluate_ventilation_deficit(
+    samples: list[dict[str, Any]],
+    outdoor_hum_pct: float | None = None,
+) -> dict[str, Any] | None:
+    """Mecanică #37: detectează stagnarea calității aerului (umiditate ridicată + MQ-2 crescător fără aerisire în 18h)."""
+    if not samples:
+        return None
+
+    latest_ts = int(samples[-1]["ts"])
+    recent_4h = [s for s in samples if int(s["ts"]) >= latest_ts - 4 * 3600]
+    if not recent_4h:
+        return None
+
+    valid_recent = [
+        s for s in recent_4h if s.get("hum_pct") is not None and s.get("gas_raw") is not None
+    ]
+    if len(valid_recent) < 60:
+        return None
+    if int(recent_4h[-1]["ts"]) - int(recent_4h[0]["ts"]) < 3 * 3600:
+        return None
+
+    hum_threshold = 76.0 if (outdoor_hum_pct is not None and outdoor_hum_pct >= 85.0) else 68.0
+
+    # Condiția (a): cel puțin 80% din eșantioanele valide din ultimele 4h au umiditate peste prag
+    above_count = sum(1 for s in valid_recent if float(s["hum_pct"]) > hum_threshold)
+    if (above_count / len(valid_recent)) < 0.80:
+        return None
+
+    # Condiția (b): media gas_raw din ultima oră față de prima oră a ferestrei >= +8.0
+    first_start_ts = int(recent_4h[0]["ts"])
+    first_hour_gas = [
+        float(s["gas_raw"]) for s in valid_recent if int(s["ts"]) <= first_start_ts + 3600
+    ]
+    last_hour_gas = [
+        float(s["gas_raw"]) for s in valid_recent if int(s["ts"]) >= latest_ts - 3600
+    ]
+    if not first_hour_gas or not last_hour_gas:
+        return None
+
+    gas_delta = (sum(last_hour_gas) / len(last_hour_gas)) - (
+        sum(first_hour_gas) / len(first_hour_gas)
+    )
+    if gas_delta < 8.0:
+        return None
+
+    # Condiția (c): lipsă semnătură de aerisire (scădere hum >= 8% sau temp >= 1.5°C în 30 min) pe ultimele 18h
+    hum_max_win: deque[tuple[int, float]] = deque()
+    temp_max_win: deque[tuple[int, float]] = deque()
+    for sample in samples:
+        curr_ts = int(sample["ts"])
+        cutoff = curr_ts - 1800
+
+        while hum_max_win and hum_max_win[0][0] < cutoff:
+            hum_max_win.popleft()
+        if sample.get("hum_pct") is not None:
+            curr_hum = float(sample["hum_pct"])
+            if hum_max_win and (hum_max_win[0][1] - curr_hum) >= 8.0:
+                return None
+            while hum_max_win and hum_max_win[-1][1] <= curr_hum:
+                hum_max_win.pop()
+            hum_max_win.append((curr_ts, curr_hum))
+
+        while temp_max_win and temp_max_win[0][0] < cutoff:
+            temp_max_win.popleft()
+        if sample.get("temp_c") is not None:
+            curr_temp = float(sample["temp_c"])
+            if temp_max_win and (temp_max_win[0][1] - curr_temp) >= 1.5:
+                return None
+            while temp_max_win and temp_max_win[-1][1] <= curr_temp:
+                temp_max_win.pop()
+            temp_max_win.append((curr_ts, curr_temp))
+
+    hum_avg = round(sum(float(s["hum_pct"]) for s in valid_recent) / len(valid_recent), 1)
+    return {
+        "hum_avg": hum_avg,
+        "hum_threshold": hum_threshold,
+        "gas_delta": round(gas_delta, 1),
+        "outdoor_hum_pct": outdoor_hum_pct,
+    }
+
+
+def _count_pir_episodes(timestamps: list[int], gap_sec: int = 600) -> int:
+    """Numără episoadele PIR distincte (două eșantioane cu diferență < gap_sec aparțin aceluiași episod)."""
+    if not timestamps:
+        return 0
+    ordered = sorted(timestamps)
+    episodes = 1
+    prev_ts = ordered[0]
+    for ts in ordered[1:]:
+        if (ts - prev_ts) >= gap_sec:
+            episodes += 1
+        prev_ts = ts
+    return episodes
+
+
+def evaluate_nocturnal_fragmentation(
+    samples: list[dict[str, Any]],
+    tz: dt.tzinfo,
+    target_date: dt.date,
+) -> dict[str, Any] | None:
+    """Mecanică #28: detectează fragmentarea nocturnă (episoade PIR între 00:00 și 05:30) față de baseline-ul anterior."""
+    night_start = dt.time(0, 0)
+    night_end = dt.time(5, 30)
+
+    observed_nights: set[dt.date] = set()
+    pir_by_date: dict[dt.date, list[int]] = {}
+    for sample in samples:
+        ts = int(sample["ts"])
+        local_dt = dt.datetime.fromtimestamp(ts, tz=tz)
+        if night_start <= local_dt.time() < night_end:
+            day = local_dt.date()
+            observed_nights.add(day)
+            if sample.get("pir"):
+                pir_by_date.setdefault(day, []).append(ts)
+
+    episodes_count = _count_pir_episodes(pir_by_date.get(target_date, []))
+
+    # Baseline strict din datele anterioare (d < target_date, maxim ultimele 14 nopți)
+    baseline_dates = sorted(d for d in observed_nights if d < target_date)[-14:]
+    baseline_counts = [_count_pir_episodes(pir_by_date.get(d, [])) for d in baseline_dates]
+    baseline_nights = len(baseline_counts)
+    baseline_mean = (sum(baseline_counts) / baseline_nights) if baseline_nights > 0 else 0.0
+
+    if baseline_nights >= 5:
+        variance = sum((c - baseline_mean) ** 2 for c in baseline_counts) / baseline_nights
+        std = math.sqrt(variance)
+        threshold = max(4.0, baseline_mean + 2.0 * std)
+    else:
+        threshold = 4.0
+
+    if episodes_count < threshold:
+        return None
+
+    return {
+        "date": target_date.isoformat(),
+        "episodes_count": episodes_count,
+        "baseline_nights": baseline_nights,
+        "baseline_mean": round(baseline_mean, 2),
+        "threshold": round(threshold, 2),
+    }
+
+
 class HomeController:
     """Logica panoului de ambianță; atașată la EdgeGuardHub ca `hub.home`."""
 
@@ -195,6 +342,7 @@ class HomeController:
         self.comfort_last_fired: dict[str, float] = {}
         self.comfort_active: list[str] = []
         self._pir_seen_since_sample = False
+        self._ventilation_last_fired_mono: float | None = None
         self.meds = MedicationService(self, store)
 
     # ------------------------------------------------------------------ setări
@@ -371,6 +519,93 @@ class HomeController:
         self.comfort_active = active
         return fired
 
+    # ------------------------------------------ analitică istoric (#37, #28)
+    async def check_ventilation_deficit(
+        self,
+        now_wall: float | None = None,
+        now_mono: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Mecanică #37: verifică deficitul de ventilație pe ultimele 18h cu cooldown 6h."""
+        now_wall = time.time() if now_wall is None else now_wall
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        if (
+            self._ventilation_last_fired_mono is not None
+            and (now_mono - self._ventilation_last_fired_mono) < VENTILATION_ALERT_COOLDOWN_SEC
+        ):
+            return []
+
+        samples = await self.store.get_raw_history(int(now_wall - 18 * 3600), int(now_wall))
+        outdoor_raw = (self.weather or {}).get("current", {}).get("hum_pct")
+        outdoor_hum_pct = float(outdoor_raw) if outdoor_raw is not None else None
+
+        result = evaluate_ventilation_deficit(samples, outdoor_hum_pct=outdoor_hum_pct)
+        if result is None:
+            return []
+
+        self._ventilation_last_fired_mono = now_mono
+        msg = (
+            f"Aer stagnant / deficit de ventilație: umiditate medie {result['hum_avg']:.1f}% "
+            f"(prag {result['hum_threshold']:.0f}%), creștere MQ-2 +{result['gas_delta']:.1f} "
+            f"fără aerisire detectată în ultimele 18h."
+        )
+        ev = await self.store.insert_event(
+            rule="ventilation_deficit",
+            severity="warning",
+            message=msg,
+            details=result,
+        )
+        outbox_msg = (
+            f"[EdgeGuard · {self.hub.active_profile.upper()} · WARNING] "
+            f"ventilation_deficit: {msg}"
+        )
+        await self.store.enqueue_outbox(outbox_msg, None, priority=2)
+        self.hub.outbox_wakeup_event.set()
+        return [ev]
+
+    async def check_nocturnal_fragmentation(
+        self,
+        now_local: dt.datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Mecanică #28: evaluează fragmentarea nocturnă (00:00–05:30) o singură dată pe zi după 06:00."""
+        now_local = self.local_now() if now_local is None else now_local
+        if now_local.hour < 6:
+            return []
+
+        target_date = now_local.date()
+        target_iso = target_date.isoformat()
+        if await self.store.kv_get(NOCTURIA_LAST_CHECKED_KEY) == target_iso:
+            return []
+
+        until_ts = int(now_local.timestamp())
+        since_ts = until_ts - 15 * 24 * 3600
+        samples = await self.store.get_raw_history(since_ts, until_ts)
+        await self.store.kv_set(NOCTURIA_LAST_CHECKED_KEY, target_iso)
+
+        tz_info = now_local.tzinfo or self.tz()
+        result = evaluate_nocturnal_fragmentation(samples, tz_info, target_date)
+        if result is None:
+            return []
+
+        msg = (
+            f"Fragmentare nocturnă detectată ({result['date']}): "
+            f"{result['episodes_count']} episoade PIR între 00:00–05:30 "
+            f"(prag {result['threshold']:.1f}, medie anterioară {result['baseline_mean']:.1f} "
+            f"pe {result['baseline_nights']} nopți)."
+        )
+        ev = await self.store.insert_event(
+            rule="nocturnal_fragmentation",
+            severity="warning",
+            message=msg,
+            details=result,
+        )
+        outbox_msg = (
+            f"[EdgeGuard · {self.hub.active_profile.upper()} · WARNING] "
+            f"nocturnal_fragmentation: {msg}"
+        )
+        await self.store.enqueue_outbox(outbox_msg, None, priority=2)
+        self.hub.outbox_wakeup_event.set()
+        return [ev]
+
     # ------------------------------------------------------------ mementouri
     async def fire_due_reminders(self) -> list[dict[str, Any]]:
         fired: list[dict[str, Any]] = []
@@ -487,6 +722,7 @@ class HomeController:
     async def control_loop(self, stop_event: asyncio.Event) -> None:
         last_sample = 0.0
         last_prune = 0.0
+        last_vent_check: float | None = None
         while not stop_event.is_set():
             try:
                 if self.hub.sensors.get("pir"):
@@ -505,6 +741,7 @@ class HomeController:
                 fired += await self.fire_due_reminders()
                 fired += await self.meds.tick()
 
+                now_mono = time.monotonic()
                 now_wall = time.time()
                 if now_wall - last_sample >= HISTORY_SAMPLE_SEC:
                     last_sample = now_wall
@@ -521,6 +758,19 @@ class HomeController:
                 if now_wall - last_prune >= 3600:
                     last_prune = now_wall
                     await self.store.prune_history(int(now_wall - HISTORY_RETENTION_SEC))
+
+                if (
+                    last_vent_check is None
+                    or (now_mono - last_vent_check) >= VENTILATION_CHECK_INTERVAL_SEC
+                ):
+                    last_vent_check = now_mono
+                    fired += await self.check_ventilation_deficit(
+                        now_wall=now_wall, now_mono=now_mono
+                    )
+
+                now_local = self.local_now()
+                if now_local.hour >= 6:
+                    fired += await self.check_nocturnal_fragmentation(now_local=now_local)
 
                 if fired or expired or before != self.thermo_demand:
                     await self.hub.broadcast_state()

@@ -502,3 +502,192 @@ async def test_rfid_live_enrollment_sqlite_auto_unlock_and_revocation(
         assert snap_fs["relay"]["active"] is True
         assert snap_fs["relay"]["hw_gas_alarm"] is True
         assert snap_fs["relay"]["source"] == "fail_safe"
+
+
+async def test_rail_sag_masks_gas_spike_after_control_relay(
+    hub_module: Any,
+    fake_clock: FakeMonotonicClock,
+) -> None:
+    """#27 pozitiv (salt gaz): control_relay('UNLOCK') + salt gas_raw peste prag -> relay_rail_sag, fără alarmă gas_threshold."""
+    h = hub_module.hub
+
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+
+    await h.control_relay("UNLOCK")
+    fake_clock.advance(1.0)
+
+    resp = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=500,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+
+    assert resp.alarm is False
+    assert resp.relay is False
+    assert h.alarm_active is False
+    assert await _count_events(hub_module, "relay_rail_sag") == 1
+    assert await _count_events(hub_module, "gas_threshold") == 0
+
+
+async def test_rail_sag_warmup_reset_near_relay_does_not_trigger_brownout(
+    hub_module: Any,
+    fake_clock: FakeMonotonicClock,
+) -> None:
+    """#27 pozitiv (warmup reset): tranziție releu + mq_warming_up False->True -> relay_rail_sag și NU power_brownout."""
+    h = hub_module.hub
+
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+            hw_relay=False,
+        )
+    )
+
+    fake_clock.advance(1.0)
+    resp = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=True,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+            hw_relay=True,
+        )
+    )
+
+    assert resp.alarm is False
+    assert resp.relay is False
+    assert await _count_events(hub_module, "relay_rail_sag") == 1
+    assert await _count_events(hub_module, "power_brownout") == 0
+
+
+async def test_gas_spike_without_relay_transition_triggers_gas_threshold(
+    hub_module: Any,
+    fake_clock: FakeMonotonicClock,
+) -> None:
+    """#27 negativ: salt gas_raw peste prag fără tranziție releu declanșează normal gas_threshold."""
+    h = hub_module.hub
+
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+
+    fake_clock.advance(5.0)
+    resp = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=500,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+
+    assert resp.alarm is True
+    assert resp.relay is True
+    assert await _count_events(hub_module, "gas_threshold") == 1
+    assert await _count_events(hub_module, "relay_rail_sag") == 0
+
+
+async def test_power_brownout_recurrent_and_uplink_drop_correlated(
+    hub_module: Any,
+    fake_clock: FakeMonotonicClock,
+) -> None:
+    """#35: două reset-uri mq_warming_up fără releu sau un reset corelat cu _last_uplink_drop_mono declanșează power_brownout (fără alarmă)."""
+    h = hub_module.hub
+
+    # A. Două tranziții mq_warming_up: False -> True fără tranziție releu
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    fake_clock.advance(10.0)
+    resp1 = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=True,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    assert resp1.alarm is False
+    assert await _count_events(hub_module, "power_brownout") == 0
+
+    fake_clock.advance(10.0)
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    fake_clock.advance(10.0)
+    resp2 = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=True,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    assert resp2.alarm is False
+    assert resp2.relay is False
+    assert await _count_events(hub_module, "power_brownout") == 1
+
+    # B. O singură tranziție mq_warming_up: False -> True corelată cu _last_uplink_drop_mono recent
+    fake_clock.advance(2000.0)  # expiră fereastra de 1800s și cooldown-ul de 120s
+    await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=False,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    h._last_uplink_drop_mono = fake_clock.now
+    fake_clock.advance(15.0)
+    resp3 = await h.process_telemetry(
+        hub_module.TelemetryIn(
+            gas_raw=150,
+            mq_warming_up=True,
+            pir=False,
+            rfid_uid=None,
+            temp_c=23.0,
+        )
+    )
+    assert resp3.alarm is False
+    assert resp3.relay is False
+    assert await _count_events(hub_module, "power_brownout") == 2
+

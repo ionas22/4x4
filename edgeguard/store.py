@@ -109,17 +109,22 @@ class SQLiteStore:
                         retry_count INTEGER NOT NULL DEFAULT 0,
                         last_error TEXT,
                         created_at TEXT NOT NULL,
-                        next_attempt_at REAL
+                        next_attempt_at REAL,
+                        priority INTEGER NOT NULL DEFAULT 1
                     );
                     """
                 )
-                # Migrare idempotentă pentru bazele existente fără coloana next_attempt_at
+                # Migrare idempotentă pentru bazele existente fără coloanele next_attempt_at / priority
                 outbox_cols = {
                     str(r["name"])
                     for r in cur.execute("PRAGMA table_info(alert_outbox)").fetchall()
                 }
                 if "next_attempt_at" not in outbox_cols:
                     cur.execute("ALTER TABLE alert_outbox ADD COLUMN next_attempt_at REAL")
+                if "priority" not in outbox_cols:
+                    cur.execute(
+                        "ALTER TABLE alert_outbox ADD COLUMN priority INTEGER NOT NULL DEFAULT 1"
+                    )
                 cur.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_outbox_status_id
@@ -130,6 +135,12 @@ class SQLiteStore:
                     """
                     CREATE INDEX IF NOT EXISTS idx_outbox_status_next_attempt
                     ON alert_outbox(status, next_attempt_at, id);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_outbox_status_prio_id
+                    ON alert_outbox(status, priority DESC, id ASC);
                     """
                 )
                 cur.execute(
@@ -369,7 +380,9 @@ class SQLiteStore:
     async def get_recent_events(self, limit: int = 15) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._get_recent_events_sync, limit)
 
-    def _enqueue_outbox_sync(self, message: str, snapshot_path: str | None, created_at: str) -> int:
+    def _enqueue_outbox_sync(
+        self, message: str, snapshot_path: str | None, created_at: str, priority: int = 1
+    ) -> int:
         with self._lock:
             conn = self._require_conn()
             cur = conn.cursor()
@@ -378,11 +391,11 @@ class SQLiteStore:
                 cur.execute(
                     """
                     INSERT INTO alert_outbox (
-                        message, snapshot_path, status, retry_count, last_error, created_at, next_attempt_at
+                        message, snapshot_path, status, retry_count, last_error, created_at, next_attempt_at, priority
                     )
-                    VALUES (?, ?, 'pending', 0, NULL, ?, NULL)
+                    VALUES (?, ?, 'pending', 0, NULL, ?, NULL, ?)
                     """,
-                    (message, snapshot_path, created_at),
+                    (message, snapshot_path, created_at, int(priority)),
                 )
                 row_id = int(cur.lastrowid or 0)
                 cur.execute("COMMIT")
@@ -391,8 +404,12 @@ class SQLiteStore:
                 cur.execute("ROLLBACK")
                 raise
 
-    async def enqueue_outbox(self, message: str, snapshot_path: str | None) -> int:
-        return await asyncio.to_thread(self._enqueue_outbox_sync, message, snapshot_path, utc_now_iso())
+    async def enqueue_outbox(
+        self, message: str, snapshot_path: str | None, priority: int = 1
+    ) -> int:
+        return await asyncio.to_thread(
+            self._enqueue_outbox_sync, message, snapshot_path, utc_now_iso(), priority
+        )
 
     def _fetch_pending_outbox_sync(
         self, limit: int = 10, now_ts: float | None = None
@@ -402,11 +419,11 @@ class SQLiteStore:
             conn = self._require_conn()
             rows = conn.execute(
                 """
-                SELECT id, message, snapshot_path, status, retry_count, last_error, created_at, next_attempt_at
+                SELECT id, message, snapshot_path, status, retry_count, last_error, created_at, next_attempt_at, priority
                 FROM alert_outbox
                 WHERE status = 'pending'
                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                ORDER BY id ASC
+                ORDER BY priority DESC, id ASC
                 LIMIT ?
                 """,
                 (due_ts, limit),
@@ -743,6 +760,47 @@ class SQLiteStore:
 
     async def get_history(self, since_ts: int, bucket_sec: int) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._get_history_sync, since_ts, bucket_sec)
+
+    def _get_raw_history_sync(
+        self, since_ts: int, until_ts: int | None = None
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._require_conn()
+            if until_ts is None:
+                rows = conn.execute(
+                    """
+                    SELECT ts, temp_c, hum_pct, gas_raw, pir
+                    FROM sensor_history
+                    WHERE ts >= ?
+                    ORDER BY ts ASC
+                    """,
+                    (int(since_ts),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ts, temp_c, hum_pct, gas_raw, pir
+                    FROM sensor_history
+                    WHERE ts >= ? AND ts <= ?
+                    ORDER BY ts ASC
+                    """,
+                    (int(since_ts), int(until_ts)),
+                ).fetchall()
+        return [
+            {
+                "ts": int(r["ts"]),
+                "temp_c": float(r["temp_c"]) if r["temp_c"] is not None else None,
+                "hum_pct": float(r["hum_pct"]) if r["hum_pct"] is not None else None,
+                "gas_raw": int(r["gas_raw"]) if r["gas_raw"] is not None else None,
+                "pir": bool(r["pir"]),
+            }
+            for r in rows
+        ]
+
+    async def get_raw_history(
+        self, since_ts: int, until_ts: int | None = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_raw_history_sync, since_ts, until_ts)
 
     def _get_events_sync(self, limit: int, severity: str | None) -> list[dict[str, Any]]:
         sql = "SELECT id, timestamp, rule, severity, message, acknowledged FROM events"
