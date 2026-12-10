@@ -92,6 +92,12 @@ CONTROL_EXACT_PATHS = frozenset(
     }
 )
 
+# Prefixe accesibile exclusiv din localhost (panoul Smart Home și resursele lui statice)
+CONTROL_PREFIX_PATHS: tuple[str, ...] = ("/api/home/", "/api/notes", "/app")
+
+# Frontend-ul multi-pagină al panoului Smart Home (servit la /app/)
+FRONTEND_DIR = Path(os.environ.get("EDGE_FRONTEND_DIR", str(BASE_DIR / "frontend")))
+
 # Valori implicite de rezervă (suprascrise automat din profiles.json)
 WATCHDOG_NORMAL_SEC = 25.0
 WATCHDOG_DEMO_SEC = 12.0

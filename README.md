@@ -60,6 +60,7 @@ flowchart LR
 | --- | --- |
 | [`hub.py`](hub.py) & [`edgeguard/`](edgeguard/api.py) | Backend FastAPI (`:8000`) modularizat în pachetul `edgeguard/` ([`config.py`](edgeguard/config.py), [`models.py`](edgeguard/models.py), [`store.py`](edgeguard/store.py), [`rules.py`](edgeguard/rules.py), [`workers.py`](edgeguard/workers.py), [`api.py`](edgeguard/api.py)) cu `hub.py` ca shim compatibil pentru `uvicorn hub:app`: middleware strict IP + `X-API-Key`, motor de reguli, CareLedger RFID, Watchdog cu stare `stale`, SQLite WAL cu fallback SD, persistență `runtime_state.json`, Active Net Probe și worker Telegram `alert_outbox` cu backoff exponențial. |
 | [`vision.py`](vision.py) | Proces separat (`edge-vision.service`): captură CSI 640×360 @ 3–5 FPS prin `picamera2`, detecție mișcare ROI în RAM (frame differencing + debounce), raportare non-blocantă către `POST /api/vision` și micro-server loopback `127.0.0.1:8001/snapshot` (rotație strictă 200 JPG). |
+| [`frontend/`](frontend/index.html) & [`edgeguard/home.py`](edgeguard/home.py) | Panoul Smart Home multi-pagină (`/app/`): termostat, confort, vreme Open-Meteo, alerte, notițe/sarcini cu mementouri, istoric senzori. |
 | [`kiosk/index.html`](kiosk/index.html) | Interfața touch 7" (800×480, zero CDN, zero scroll vertical) servită de `hub.py` pe `GET /` (exclusiv `127.0.0.1`). |
 | [`profiles.json`](profiles.json) | Configurația versionată pentru profilurile `senior`, `child`, `caregiver`, maparea cardurilor RFID, politica de notificări/outbox și multiplicatorul Demo Mode. |
 | [`node_mega/node_mega.ino`](node_mega/node_mega.ino) | Firmware Arduino Mega 2560 + OSOYOO MEGA-IoT Shield (fără `String`, WiFiEsp DHCP, ISR PIR, MQ-2 warm-up 90s, RC522 1 MHz SPI, DHT11 safe, releu D6 și comutator `USE_SERIAL_FALLBACK`). |
@@ -94,6 +95,8 @@ Middleware-ul HTTP din [`hub.py`](hub.py) inspectează direct IP-ul conexiunii T
 | `POST /api/calibrate_mq` | `127.0.0.1`, `::1` | Doar loopback | `HTTP 403` | Calibrează pragul MQ-2 la `min(1023, gas_raw + 150)` per profil și persistă în `runtime_state.json`. |
 | `POST /api/telemetry` | `192.168.4.0/24`, `127.0.0.1`, `::1` | Header `X-API-Key` | `HTTP 403` (IP) / `HTTP 401` (cheie) | Primește telemetria Arduino Mega / `serial_bridge.py` / `sim_node.py`; întoarce `{"ok": true, "alarm": bool, "relay": bool}`. |
 | `POST /api/vision` | `127.0.0.1`, `::1` | Header `X-API-Key` | `HTTP 403` (IP) / `HTTP 401` (cheie) | Primește starea ROI de la `vision.py` și evaluează regula `vision_roi_alert`. |
+| `GET /app/…` | `127.0.0.1`, `::1` | Doar loopback | `HTTP 403` | Panoul Smart Home multi-pagină ([`frontend/`](frontend/index.html)), servit cu `Cache-Control: no-cache`. |
+| `/api/home/*`, `/api/notes*` | `127.0.0.1`, `::1` | Doar loopback (prefix) | `HTTP 403` | Setări termostat/confort/vreme, istoric senzori, evenimente filtrate, geocodare și CRUD notițe/sarcini. |
 | `GET /health` | Local / interfața de bind | Fără secrete | — | Readiness check pentru `start_kiosk.sh` și `verify_demo.sh` (`ok`, `storage_mode`, `active_profile`, `node_status`, `uplink_online`). |
 
 > Micro-serverul de snapshot din [`vision.py`](vision.py) ascultă exclusiv pe `127.0.0.1:8001` (`POST /snapshot`, `GET /health`).
@@ -108,6 +111,23 @@ Middleware-ul HTTP din [`hub.py`](hub.py) inspectează direct IP-ul conexiunii T
 - Mișcarea non-umană din ROI (animale de companie, perdele, variații bruște de iluminare) poate seta `person_present=true`.
 - O persoană complet nemișcată poate ieși treptat din detecție pe măsură ce fundalul adaptiv (`cv2.accumulateWeighted`) o absoarbe.
 - Contractul JSON din [`contracts/api_contract.json`](contracts/api_contract.json) păstrează intenționat ambele câmpuri (`person_present` și `motion_in_roi`) neschimbate, astfel încât un detector real de persoane (ex. TFLite / MobileNet-SSD / YOLO) să poată fi integrat ulterior în `vision.py` fără modificări în `hub.py`.
+
+---
+
+## Panoul Smart Home (`/app/`)
+
+Interfața principală a kiosk-ului este un panou de comandă pentru ambianța camerei, fără build și fără CDN (HTML/CSS/JS module în [`frontend/`](frontend/index.html)), proiectat pe o scenă 1000×600 scalată automat (0.8 pe ecranul 7" de 800×480). `start_kiosk.sh` deschide implicit `http://127.0.0.1:8000/app/`; kiosk-ul vechi rămâne la `/`.
+
+**Fluxul datelor de la senzori:**
+
+1. Arduino Mega citește DHT11 (temperatură/umiditate la ≥2.5s), MQ-2 (medie analogică), PIR (ISR) și RFID și trimite JSON la ~2s prin Wi-Fi (`POST /api/telemetry` + `X-API-Key`) sau prin USB → [`serial_bridge.py`](serial_bridge.py).
+2. [`edgeguard/rules.py`](edgeguard/rules.py) validează payload-ul (Pydantic), actualizează `hub.sensors`, rulează regulile (gaz cu histerezis, PIR fără RFID, watchdog, inactivitate) și scrie evenimentele în SQLite.
+3. După fiecare telemetrie, hub-ul trimite pe `WS /ws` un snapshot complet; acum acesta include și blocul `home` (termostat, confort, vreme compactă, rezumat notițe).
+4. [`edgeguard/home.py`](edgeguard/home.py) rulează două bucle: **control** (la 10s: cerere termostat cu histerezis și program eco, alerte de confort cu perioadă de grație de 2 min și cooldown de 30 min, mementouri scadente, eșantion de istoric la 1 min, păstrat 14 zile) și **vreme** (Open-Meteo la 30 min, doar când uplink-ul e online; ultima prognoză e păstrată în SQLite pentru afișare offline).
+
+**Pagini:** Acasă (layout-ul din design: cameră live, istoric senzori, vreme, răsărit/apus, sarcina următoare, cadran termostat, dispozitive), Climat (moduri, ținte confort/eco, histerezis, interval eco, limite de confort, grafic 24h), Vreme (orar 24h, 7 zile, căutare localitate), Alerte (stare alarmă, filtre, confirmare), Notițe (sarcini cu termen și prioritate, notițe libere), Setări (profil, Telegram, mod demo, calibrare MQ-2, fus orar, stare sistem). Câmpurile de text au tastatură pe ecran cu diacritice.
+
+> Releul D6 este folosit pentru încuietoare. Termostatul calculează cererea de încălzire/răcire (`home.thermostat.demand`), dar până la conectarea unui al doilea releu sau a unei prize smart nu comandă un element fizic.
 
 ---
 

@@ -8,12 +8,15 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from edgeguard.config import (
     CONTROL_EXACT_PATHS,
+    CONTROL_PREFIX_PATHS,
     FORBIDDEN_ROOT_INDEX_HTML,
+    FRONTEND_DIR,
     INDEX_HTML_PATH,
     KIOSK_DEFAULT_HTML_PATH,
     VISION_LATEST_FRAME_ENDPOINT,
@@ -26,6 +29,9 @@ from edgeguard.config import (
 from edgeguard.models import (
     CalibrateMqIn,
     DemoModeUpdateIn,
+    HomeSettingsIn,
+    NoteCreateIn,
+    NoteUpdateIn,
     PolicyUpdateIn,
     ProfileUpdateIn,
     RelayControlIn,
@@ -36,6 +42,7 @@ from edgeguard.models import (
     VisionIn,
     VisionOut,
 )
+from edgeguard.home import HomeController, normalize_iso_utc
 from edgeguard.rules import EdgeGuardHub
 from edgeguard.store import SQLiteStore
 
@@ -45,13 +52,18 @@ from edgeguard.store import SQLiteStore
 
 store = SQLiteStore()
 hub = EdgeGuardHub(store)
+home = HomeController(hub, store)
+hub.home = home
 stop_bg_event = asyncio.Event()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await store.initialize()
+    await home.load()
     tasks = [
+        asyncio.create_task(home.control_loop(stop_bg_event)),
+        asyncio.create_task(home.weather_loop(stop_bg_event)),
         asyncio.create_task(hub.monitor_watchdog_and_inactivity_loop(stop_bg_event)),
         asyncio.create_task(hub.active_net_probe_loop(stop_bg_event)),
         asyncio.create_task(hub.alert_outbox_worker_loop(stop_bg_event)),
@@ -88,13 +100,17 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
     client_host = request.client.host if request.client else None
 
     # 1. Rutele de control și GET / acceptă exclusiv 127.0.0.1 / ::1
-    if path in CONTROL_EXACT_PATHS:
+    if path in CONTROL_EXACT_PATHS or path.startswith(CONTROL_PREFIX_PATHS):
         if not is_loopback_ip(client_host):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Acces interzis: ruta acceptă exclusiv localhost (127.0.0.1/::1)."},
             )
-        return await call_next(request)
+        response = await call_next(request)
+        if path.startswith("/app"):
+            # Kiosk-ul trebuie să preia imediat fișierele noi după un deploy (revalidare ETag).
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     # 2. /api/telemetry acceptă exclusiv 192.168.4.x sau 127.0.0.1 + X-API-Key
     if path == "/api/telemetry":
@@ -339,3 +355,128 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         hub.ws_clients.discard(websocket)
+
+
+# =============================================================================
+# Panou Smart Home (exclusiv localhost prin CONTROL_PREFIX_PATHS)
+# =============================================================================
+
+
+@app.get("/api/home/settings")
+async def get_home_settings() -> dict[str, Any]:
+    return home.settings_dict()
+
+
+@app.put("/api/home/settings")
+async def put_home_settings(body: HomeSettingsIn) -> dict[str, Any]:
+    if not home.validate_timezone(body.timezone):
+        raise HTTPException(status_code=422, detail=f"Fus orar necunoscut: {body.timezone}")
+    c = body.comfort
+    if c.temp_min_c >= c.temp_max_c or c.hum_min_pct >= c.hum_max_pct:
+        raise HTTPException(status_code=422, detail="Limitele minime trebuie să fie sub cele maxime.")
+    return await home.update_settings(body)
+
+
+@app.get("/api/home/state")
+async def get_home_state() -> dict[str, Any]:
+    return await home.build_snapshot()
+
+
+@app.get("/api/home/weather")
+async def get_home_weather() -> dict[str, Any]:
+    return home.weather_status()
+
+
+@app.post("/api/home/weather/refresh")
+async def post_home_weather_refresh() -> dict[str, Any]:
+    home.weather_refresh_event.set()
+    return {"ok": True}
+
+
+@app.get("/api/home/geocode")
+async def get_home_geocode(q: str = Query(..., min_length=2, max_length=80)) -> dict[str, Any]:
+    if not hub.uplink_online:
+        raise HTTPException(status_code=503, detail="Căutarea localității necesită internet (uplink offline).")
+    try:
+        return {"results": await home.geocode(q)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Căutare eșuată: {exc}") from exc
+
+
+@app.get("/api/home/history")
+async def get_home_history(
+    hours: int = Query(24, ge=1, le=336),
+    bucket_min: int = Query(60, ge=1, le=1440),
+) -> dict[str, Any]:
+    since = int(time.time()) - hours * 3600
+    points = await store.get_history(since_ts=since, bucket_sec=bucket_min * 60)
+    return {"hours": hours, "bucket_min": bucket_min, "points": points}
+
+
+@app.get("/api/home/events")
+async def get_home_events(
+    limit: int = Query(100, ge=1, le=500),
+    severity: str | None = Query(None, pattern="^(info|warning|critical)$"),
+) -> dict[str, Any]:
+    return {"events": await store.get_events(limit=limit, severity=severity)}
+
+
+def _parse_due(raw: str | None) -> str | None:
+    try:
+        return normalize_iso_utc(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Dată scadentă invalidă: {raw}") from exc
+
+
+@app.get("/api/notes")
+async def get_notes() -> dict[str, Any]:
+    return {"notes": await store.list_notes()}
+
+
+@app.post("/api/notes")
+async def post_note(body: NoteCreateIn) -> dict[str, Any]:
+    note = await store.create_note(
+        kind=body.kind,
+        title=body.title.strip(),
+        body=body.body.strip(),
+        priority=body.priority,
+        due_at=_parse_due(body.due_at),
+    )
+    await hub.broadcast_state()
+    return note
+
+
+@app.patch("/api/notes/{note_id}")
+async def patch_note(note_id: int, body: NoteUpdateIn) -> dict[str, Any]:
+    fields = body.model_dump(exclude_unset=True, exclude={"clear_due"})
+    fields = {k: v for k, v in fields.items() if v is not None}
+    if "title" in fields:
+        fields["title"] = fields["title"].strip()
+    if "due_at" in fields:
+        fields["due_at"] = _parse_due(fields["due_at"])
+        fields["reminded"] = False
+    if body.clear_due:
+        fields["due_at"] = None
+        fields["reminded"] = False
+    note = await store.update_note(note_id, fields)
+    if note is None:
+        raise HTTPException(status_code=404, detail="Notița nu există.")
+    await hub.broadcast_state()
+    return note
+
+
+@app.delete("/api/notes/{note_id}")
+async def delete_note(note_id: int) -> dict[str, Any]:
+    if not await store.delete_note(note_id):
+        raise HTTPException(status_code=404, detail="Notița nu există.")
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+@app.get("/app")
+async def redirect_app() -> RedirectResponse:
+    return RedirectResponse(url="/app/")
+
+
+if FRONTEND_DIR.is_dir():
+    app.mount("/app", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

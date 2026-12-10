@@ -88,3 +88,80 @@ class RfidCardDeleteIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     uid: str = Field(..., pattern=r"^[0-9A-Fa-f]{8,14}$")
+
+
+# =============================================================================
+# Panou Smart Home: termostat, confort, vreme, notițe
+# =============================================================================
+
+_HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class ThermostatScheduleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    start: str = Field(default="22:30", pattern=_HHMM)
+    end: str = Field(default="06:30", pattern=_HHMM)
+
+
+class ThermostatSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["off", "heat", "cool", "auto"] = "heat"
+    target_c: float = Field(default=21.5, ge=5.0, le=35.0)
+    eco_target_c: float = Field(default=18.5, ge=5.0, le=35.0)
+    hysteresis_c: float = Field(default=0.5, ge=0.1, le=3.0)
+    schedule: ThermostatScheduleIn = Field(default_factory=ThermostatScheduleIn)
+
+
+class ComfortSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alerts_enabled: bool = True
+    temp_min_c: float = Field(default=18.0, ge=-10.0, le=40.0)
+    temp_max_c: float = Field(default=27.0, ge=-10.0, le=45.0)
+    hum_min_pct: float = Field(default=30.0, ge=0.0, le=100.0)
+    hum_max_pct: float = Field(default=65.0, ge=0.0, le=100.0)
+
+
+class WeatherSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    location_name: str = Field(default="București", min_length=1, max_length=80)
+    latitude: float = Field(default=44.4268, ge=-90.0, le=90.0)
+    longitude: float = Field(default=26.1025, ge=-180.0, le=180.0)
+    refresh_min: int = Field(default=30, ge=10, le=240)
+
+
+class HomeSettingsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    room_name: str = Field(default="Camera de zi", min_length=1, max_length=40)
+    timezone: str = Field(default="Europe/Bucharest", min_length=3, max_length=64)
+    thermostat: ThermostatSettingsIn = Field(default_factory=ThermostatSettingsIn)
+    comfort: ComfortSettingsIn = Field(default_factory=ComfortSettingsIn)
+    weather: WeatherSettingsIn = Field(default_factory=WeatherSettingsIn)
+
+
+class NoteCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["todo", "note"] = "todo"
+    title: str = Field(..., min_length=1, max_length=120)
+    body: str = Field(default="", max_length=2000)
+    priority: Literal["low", "normal", "high"] = "normal"
+    due_at: str | None = Field(default=None, max_length=40)
+
+
+class NoteUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["todo", "note"] | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    body: str | None = Field(default=None, max_length=2000)
+    priority: Literal["low", "normal", "high"] | None = None
+    due_at: str | None = Field(default=None, max_length=40)
+    clear_due: bool = False
+    done: bool | None = None

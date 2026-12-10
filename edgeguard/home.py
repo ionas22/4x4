@@ -1,0 +1,535 @@
+"""Panou Smart Home: termostat, limite de confort, vreme (Open-Meteo), istoric senzori și mementouri.
+
+Totul rulează local pe hub. Singura dependență externă este prognoza meteo, descărcată doar
+când uplink-ul (eth0/usb0) este online și păstrată în SQLite pentru afișare offline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import time
+from typing import TYPE_CHECKING, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+
+from edgeguard.config import logger, utc_now_iso
+from edgeguard.models import HomeSettingsIn
+from edgeguard.store import SQLiteStore
+
+if TYPE_CHECKING:  # pragma: no cover
+    from edgeguard.rules import EdgeGuardHub
+
+SETTINGS_KEY = "home_settings"
+WEATHER_CACHE_KEY = "weather_cache"
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+
+HISTORY_SAMPLE_SEC = 60
+HISTORY_RETENTION_SEC = 14 * 24 * 3600
+CONTROL_LOOP_SEC = 10.0
+COMFORT_BREACH_GRACE_SEC = 120.0
+COMFORT_ALERT_COOLDOWN_SEC = 30 * 60.0
+
+# Coduri WMO (Open-Meteo) -> (descriere RO, cheie pictogramă folosită de frontend)
+WMO_CODES: dict[int, tuple[str, str]] = {
+    0: ("Senin", "sun"),
+    1: ("Predominant senin", "sun"),
+    2: ("Parțial noros", "partly"),
+    3: ("Înnorat", "cloud"),
+    45: ("Ceață", "fog"),
+    48: ("Ceață cu chiciură", "fog"),
+    51: ("Burniță slabă", "drizzle"),
+    53: ("Burniță", "drizzle"),
+    55: ("Burniță densă", "drizzle"),
+    56: ("Burniță înghețată", "drizzle"),
+    57: ("Burniță înghețată", "drizzle"),
+    61: ("Ploaie slabă", "rain"),
+    63: ("Ploaie", "rain"),
+    65: ("Ploaie torențială", "rain"),
+    66: ("Ploaie înghețată", "rain"),
+    67: ("Ploaie înghețată", "rain"),
+    71: ("Ninsoare slabă", "snow"),
+    73: ("Ninsoare", "snow"),
+    75: ("Ninsoare abundentă", "snow"),
+    77: ("Fulgi de zăpadă", "snow"),
+    80: ("Averse slabe", "rain"),
+    81: ("Averse", "rain"),
+    82: ("Averse violente", "storm"),
+    85: ("Averse de ninsoare", "snow"),
+    86: ("Averse de ninsoare", "snow"),
+    95: ("Furtună", "storm"),
+    96: ("Furtună cu grindină", "storm"),
+    99: ("Furtună cu grindină", "storm"),
+}
+
+
+def describe_wmo(code: Any) -> tuple[str, str]:
+    try:
+        return WMO_CODES.get(int(code), ("Necunoscut", "cloud"))
+    except (TypeError, ValueError):
+        return ("Necunoscut", "cloud")
+
+
+def parse_hhmm(value: str) -> dt.time:
+    hh, mm = value.split(":", 1)
+    return dt.time(int(hh), int(mm))
+
+
+def in_window(now: dt.time, start: dt.time, end: dt.time) -> bool:
+    """Interval [start, end) care poate trece peste miezul nopții (ex. 22:30 → 06:30)."""
+    if start == end:
+        return False
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end
+
+
+def normalize_iso_utc(raw: str | None) -> str | None:
+    """Acceptă ISO 8601 (cu sau fără fus) și întoarce formatul UTC folosit în DB (…Z)."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def normalize_open_meteo(raw: dict[str, Any], location_name: str) -> dict[str, Any]:
+    """Transformă răspunsul Open-Meteo într-un format compact, stabil pentru frontend."""
+    cur = raw.get("current") or {}
+    desc, icon = describe_wmo(cur.get("weather_code"))
+    current = {
+        "time": cur.get("time"),
+        "temp_c": cur.get("temperature_2m"),
+        "feels_c": cur.get("apparent_temperature"),
+        "hum_pct": cur.get("relative_humidity_2m"),
+        "wind_kmh": cur.get("wind_speed_10m"),
+        "code": cur.get("weather_code"),
+        "is_day": bool(cur.get("is_day", 1)),
+        "desc": desc,
+        "icon": icon,
+    }
+
+    daily_raw = raw.get("daily") or {}
+    daily: list[dict[str, Any]] = []
+    for i, day in enumerate(daily_raw.get("time") or []):
+        def pick(key: str) -> Any:
+            values = daily_raw.get(key) or []
+            return values[i] if i < len(values) else None
+
+        d_desc, d_icon = describe_wmo(pick("weather_code"))
+        daily.append(
+            {
+                "date": day,
+                "code": pick("weather_code"),
+                "desc": d_desc,
+                "icon": d_icon,
+                "max_c": pick("temperature_2m_max"),
+                "min_c": pick("temperature_2m_min"),
+                "precip_prob": pick("precipitation_probability_max"),
+                "sunrise": pick("sunrise"),
+                "sunset": pick("sunset"),
+            }
+        )
+
+    hourly_raw = raw.get("hourly") or {}
+    hourly: list[dict[str, Any]] = []
+    cur_time = str(cur.get("time") or "")[:13]  # YYYY-MM-DDTHH
+    started = False
+    for i, ts in enumerate(hourly_raw.get("time") or []):
+        if not started:
+            if cur_time and str(ts)[:13] < cur_time:
+                continue
+            started = True
+        h_codes = hourly_raw.get("weather_code") or []
+        code = h_codes[i] if i < len(h_codes) else None
+        h_desc, h_icon = describe_wmo(code)
+        temps = hourly_raw.get("temperature_2m") or []
+        probs = hourly_raw.get("precipitation_probability") or []
+        hourly.append(
+            {
+                "time": ts,
+                "temp_c": temps[i] if i < len(temps) else None,
+                "precip_prob": probs[i] if i < len(probs) else None,
+                "code": code,
+                "desc": h_desc,
+                "icon": h_icon,
+            }
+        )
+        if len(hourly) >= 24:
+            break
+
+    return {
+        "location": location_name,
+        "timezone": raw.get("timezone"),
+        "current": current,
+        "daily": daily,
+        "hourly": hourly,
+        "fetched_at": utc_now_iso(),
+    }
+
+
+class HomeController:
+    """Logica panoului de ambianță; atașată la EdgeGuardHub ca `hub.home`."""
+
+    def __init__(self, hub: "EdgeGuardHub", store: SQLiteStore) -> None:
+        self.hub = hub
+        self.store = store
+        self.settings = HomeSettingsIn()
+        self.weather: dict[str, Any] | None = None
+        self.weather_error: str | None = None
+        self.weather_last_attempt: str | None = None
+        self.weather_refresh_event = asyncio.Event()
+
+        self.thermo_demand: Literal["off", "idle", "heat", "cool"] = "off"
+        self.thermo_demand_since: str = utc_now_iso()
+        self.comfort_breach_since: dict[str, float] = {}
+        self.comfort_last_fired: dict[str, float] = {}
+        self.comfort_active: list[str] = []
+        self._pir_seen_since_sample = False
+
+    # ------------------------------------------------------------------ setări
+    async def load(self) -> None:
+        raw = await self.store.kv_get(SETTINGS_KEY)
+        if isinstance(raw, dict):
+            try:
+                self.settings = HomeSettingsIn.model_validate(raw)
+            except ValueError as exc:
+                logger.warning("Setări panou invalide în DB, se folosesc valorile implicite: %s", exc)
+        cached = await self.store.kv_get(WEATHER_CACHE_KEY)
+        if isinstance(cached, dict):
+            self.weather = cached
+        self.evaluate_thermostat()
+
+    def settings_dict(self) -> dict[str, Any]:
+        return self.settings.model_dump()
+
+    @staticmethod
+    def validate_timezone(name: str) -> bool:
+        try:
+            ZoneInfo(name)
+            return True
+        except (ZoneInfoNotFoundError, ValueError):
+            return False
+
+    async def update_settings(self, new_settings: HomeSettingsIn) -> dict[str, Any]:
+        old_weather = self.settings.weather
+        self.settings = new_settings
+        await self.store.kv_set(SETTINGS_KEY, new_settings.model_dump())
+        if new_settings.weather != old_weather:
+            if (
+                new_settings.weather.latitude != old_weather.latitude
+                or new_settings.weather.longitude != old_weather.longitude
+            ):
+                self.weather = None
+            self.weather_refresh_event.set()
+        self.evaluate_thermostat()
+        await self.hub.broadcast_state()
+        return self.settings_dict()
+
+    # ------------------------------------------------------------- termostat
+    def tz(self) -> dt.tzinfo:
+        try:
+            return ZoneInfo(self.settings.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return dt.timezone.utc
+
+    def local_now(self) -> dt.datetime:
+        return dt.datetime.now(self.tz())
+
+    def schedule_state(self, now: dt.datetime | None = None) -> dict[str, Any]:
+        sched = self.settings.thermostat.schedule
+        now = now or self.local_now()
+        start, end = parse_hhmm(sched.start), parse_hhmm(sched.end)
+        eco_now = sched.enabled and in_window(now.time(), start, end)
+        next_change: dt.datetime | None = None
+        if sched.enabled and start != end:
+            boundary = end if eco_now else start
+            candidate = now.replace(hour=boundary.hour, minute=boundary.minute, second=0, microsecond=0)
+            if candidate <= now:
+                candidate += dt.timedelta(days=1)
+            next_change = candidate
+        return {
+            "period": "eco" if eco_now else "comfort",
+            "next_change_local": next_change.strftime("%H:%M") if next_change else None,
+            "minutes_to_change": (
+                int((next_change - now).total_seconds() // 60) if next_change else None
+            ),
+        }
+
+    def active_target(self, period: str) -> float:
+        t = self.settings.thermostat
+        return t.eco_target_c if period == "eco" else t.target_c
+
+    def evaluate_thermostat(self) -> dict[str, Any]:
+        t = self.settings.thermostat
+        sched = self.schedule_state()
+        target = self.active_target(sched["period"])
+        temp = self.hub.sensors.get("temp_c")
+        previous = self.thermo_demand
+
+        if t.mode == "off":
+            demand: Literal["off", "idle", "heat", "cool"] = "off"
+        elif temp is None or self.hub.node_status == "offline":
+            demand = "idle"
+        else:
+            demand = previous if previous in ("heat", "cool") else "idle"
+            can_heat = t.mode in ("heat", "auto")
+            can_cool = t.mode in ("cool", "auto")
+            if demand == "heat" and (not can_heat or temp >= target):
+                demand = "idle"
+            if demand == "cool" and (not can_cool or temp <= target):
+                demand = "idle"
+            if demand == "idle":
+                if can_heat and temp <= target - t.hysteresis_c:
+                    demand = "heat"
+                elif can_cool and temp >= target + t.hysteresis_c:
+                    demand = "cool"
+
+        if demand != previous:
+            self.thermo_demand = demand
+            self.thermo_demand_since = utc_now_iso()
+
+        return {
+            "mode": t.mode,
+            "target_c": target,
+            "comfort_target_c": t.target_c,
+            "eco_target_c": t.eco_target_c,
+            "hysteresis_c": t.hysteresis_c,
+            "schedule": t.schedule.model_dump(),
+            "period": sched["period"],
+            "next_change_local": sched["next_change_local"],
+            "minutes_to_change": sched["minutes_to_change"],
+            "current_c": temp,
+            "delta_c": round(temp - target, 1) if temp is not None else None,
+            "demand": self.thermo_demand,
+            "demand_since": self.thermo_demand_since,
+            # Releul D6 este folosit pentru încuietoare; încă nu există un element de execuție termic.
+            "actuator": None,
+        }
+
+    # --------------------------------------------------------------- confort
+    def _comfort_checks(self) -> list[tuple[str, bool, str]]:
+        c = self.settings.comfort
+        temp = self.hub.sensors.get("temp_c")
+        hum = self.hub.sensors.get("hum_pct")
+        checks: list[tuple[str, bool, str]] = []
+        if temp is not None:
+            checks.append(
+                ("comfort_temp_low", temp < c.temp_min_c,
+                 f"Temperatură scăzută în cameră: {temp:.1f}°C (minim {c.temp_min_c:.1f}°C).")
+            )
+            checks.append(
+                ("comfort_temp_high", temp > c.temp_max_c,
+                 f"Temperatură ridicată în cameră: {temp:.1f}°C (maxim {c.temp_max_c:.1f}°C).")
+            )
+        if hum is not None:
+            checks.append(
+                ("comfort_hum_low", hum < c.hum_min_pct,
+                 f"Aer prea uscat: umiditate {hum:.0f}% (minim {c.hum_min_pct:.0f}%).")
+            )
+            checks.append(
+                ("comfort_hum_high", hum > c.hum_max_pct,
+                 f"Umiditate ridicată: {hum:.0f}% (maxim {c.hum_max_pct:.0f}%).")
+            )
+        return checks
+
+    async def check_comfort(self, now_mono: float | None = None) -> list[dict[str, Any]]:
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        fired: list[dict[str, Any]] = []
+        active: list[str] = []
+        if self.hub.node_status == "offline":
+            self.comfort_breach_since.clear()
+            self.comfort_active = []
+            return fired
+        for rule, breached, message in self._comfort_checks():
+            if not breached:
+                self.comfort_breach_since.pop(rule, None)
+                continue
+            active.append(rule)
+            since = self.comfort_breach_since.setdefault(rule, now_mono)
+            if not self.settings.comfort.alerts_enabled:
+                continue
+            if now_mono - since < COMFORT_BREACH_GRACE_SEC:
+                continue
+            last = self.comfort_last_fired.get(rule)
+            if last is not None and now_mono - last < COMFORT_ALERT_COOLDOWN_SEC:
+                continue
+            self.comfort_last_fired[rule] = now_mono
+            fired.append(
+                await self.store.insert_event(rule=rule, severity="warning", message=message)
+            )
+        self.comfort_active = active
+        return fired
+
+    # ------------------------------------------------------------ mementouri
+    async def fire_due_reminders(self) -> list[dict[str, Any]]:
+        fired: list[dict[str, Any]] = []
+        for note in await self.store.list_due_reminders(utc_now_iso()):
+            await self.store.update_note(note["id"], {"reminded": True})
+            fired.append(
+                await self.store.insert_event(
+                    rule="reminder",
+                    severity="info",
+                    message=f"Memento: {note['title']}",
+                    details={"note_id": note["id"]},
+                )
+            )
+        return fired
+
+    # ---------------------------------------------------------------- vreme
+    async def fetch_weather(self, client: httpx.AsyncClient) -> dict[str, Any]:
+        w = self.settings.weather
+        params = {
+            "latitude": w.latitude,
+            "longitude": w.longitude,
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,"
+            "wind_speed_10m,is_day",
+            "hourly": "temperature_2m,weather_code,precipitation_probability",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,"
+            "precipitation_probability_max",
+            "timezone": "auto",
+            "forecast_days": 7,
+            "wind_speed_unit": "kmh",
+        }
+        self.weather_last_attempt = utc_now_iso()
+        resp = await client.get(OPEN_METEO_FORECAST_URL, params=params)
+        resp.raise_for_status()
+        data = normalize_open_meteo(resp.json(), w.location_name)
+        self.weather = data
+        self.weather_error = None
+        await self.store.kv_set(WEATHER_CACHE_KEY, data)
+        return data
+
+    async def geocode(self, query: str) -> list[dict[str, Any]]:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+            resp = await client.get(
+                OPEN_METEO_GEOCODE_URL,
+                params={"name": query, "count": 6, "language": "ro", "format": "json"},
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results") or []
+        return [
+            {
+                "name": r.get("name"),
+                "admin": r.get("admin1"),
+                "country": r.get("country"),
+                "latitude": r.get("latitude"),
+                "longitude": r.get("longitude"),
+                "timezone": r.get("timezone"),
+            }
+            for r in results
+            if r.get("latitude") is not None and r.get("longitude") is not None
+        ]
+
+    def weather_status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.settings.weather.enabled,
+            "location": self.settings.weather.location_name,
+            "uplink_online": self.hub.uplink_online,
+            "error": self.weather_error,
+            "last_attempt": self.weather_last_attempt,
+            "data": self.weather,
+        }
+
+    # ---------------------------------------------------------- snapshot WS
+    async def build_snapshot(self) -> dict[str, Any]:
+        notes = await self.store.list_notes()
+        now_iso = utc_now_iso()
+        open_todos = [n for n in notes if n["kind"] == "todo" and not n["done"]]
+        overdue = [n for n in open_todos if n["due_at"] and n["due_at"] <= now_iso]
+        weather_compact = None
+        if self.weather:
+            weather_compact = {
+                "location": self.weather.get("location"),
+                "current": self.weather.get("current"),
+                "daily": (self.weather.get("daily") or [])[:4],
+                "fetched_at": self.weather.get("fetched_at"),
+            }
+        return {
+            "room_name": self.settings.room_name,
+            "timezone": self.settings.timezone,
+            "local_time": self.local_now().strftime("%Y-%m-%dT%H:%M:%S"),
+            "thermostat": self.evaluate_thermostat(),
+            "comfort": {**self.settings.comfort.model_dump(), "active": list(self.comfort_active)},
+            "weather": weather_compact,
+            "weather_error": self.weather_error,
+            "notes": {
+                "open_todos": len(open_todos),
+                "overdue": len(overdue),
+                "done_todos": sum(1 for n in notes if n["kind"] == "todo" and n["done"]),
+                "upcoming": open_todos[:5],
+                "notes_count": sum(1 for n in notes if n["kind"] == "note"),
+            },
+        }
+
+    # ---------------------------------------------------------------- bucle
+    async def control_loop(self, stop_event: asyncio.Event) -> None:
+        last_sample = 0.0
+        last_prune = 0.0
+        while not stop_event.is_set():
+            try:
+                if self.hub.sensors.get("pir"):
+                    self._pir_seen_since_sample = True
+                before = self.thermo_demand
+                self.evaluate_thermostat()
+                fired = await self.check_comfort()
+                fired += await self.fire_due_reminders()
+
+                now_wall = time.time()
+                if now_wall - last_sample >= HISTORY_SAMPLE_SEC:
+                    last_sample = now_wall
+                    if self.hub.node_status != "offline" and self.hub.has_received_telemetry:
+                        s = self.hub.sensors
+                        await self.store.insert_history_sample(
+                            ts=int(now_wall // HISTORY_SAMPLE_SEC * HISTORY_SAMPLE_SEC),
+                            temp_c=s.get("temp_c"),
+                            hum_pct=s.get("hum_pct"),
+                            gas_raw=s.get("gas_raw"),
+                            pir=self._pir_seen_since_sample or bool(s.get("pir")),
+                        )
+                        self._pir_seen_since_sample = False
+                if now_wall - last_prune >= 3600:
+                    last_prune = now_wall
+                    await self.store.prune_history(int(now_wall - HISTORY_RETENTION_SEC))
+
+                if fired or before != self.thermo_demand:
+                    await self.hub.broadcast_state()
+            except Exception as exc:  # pragma: no cover - bucla nu trebuie să moară
+                logger.exception("Eroare în bucla panoului smart home: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=CONTROL_LOOP_SEC)
+            except asyncio.TimeoutError:
+                pass
+
+    async def weather_loop(self, stop_event: asyncio.Event) -> None:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            while not stop_event.is_set():
+                wait_sec = float(self.settings.weather.refresh_min * 60)
+                if self.settings.weather.enabled:
+                    if self.hub.uplink_online:
+                        try:
+                            await self.fetch_weather(client)
+                            await self.hub.broadcast_state()
+                        except Exception as exc:
+                            self.weather_error = f"Prognoza nu a putut fi descărcată: {exc}"
+                            logger.warning(self.weather_error)
+                            wait_sec = 120.0
+                    else:
+                        self.weather_error = "Fără conexiune la internet (uplink offline)."
+                        wait_sec = 60.0
+                self.weather_refresh_event.clear()
+                stop_task = asyncio.create_task(stop_event.wait())
+                refresh_task = asyncio.create_task(self.weather_refresh_event.wait())
+                done, pending = await asyncio.wait(
+                    {stop_task, refresh_task}, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()

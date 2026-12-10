@@ -142,6 +142,43 @@ class SQLiteStore:
                     );
                     """
                 )
+                # --- Panou Smart Home: notițe/sarcini, istoric senzori, setări cheie-valoare ---
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS notes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL DEFAULT 'todo',
+                        title TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        priority TEXT NOT NULL DEFAULT 'normal',
+                        due_at TEXT,
+                        done INTEGER NOT NULL DEFAULT 0,
+                        reminded INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sensor_history (
+                        ts INTEGER PRIMARY KEY,
+                        temp_c REAL,
+                        hum_pct REAL,
+                        gas_raw INTEGER,
+                        pir INTEGER NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS kv_settings (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")
@@ -536,3 +573,227 @@ class SQLiteStore:
             "disk_free_mb": disk_free_mb,
             "disk_used_pct": disk_used_pct,
         }
+
+    # =========================================================================
+    # Panou Smart Home: setări cheie-valoare, istoric senzori, notițe & sarcini
+    # =========================================================================
+
+    def _execute_write_sync(self, sql: str, params: tuple[Any, ...] = ()) -> tuple[int, int]:
+        """Rulează o singură instrucțiune de scriere în tranzacție; întoarce (lastrowid, rowcount)."""
+        with self._lock:
+            conn = self._require_conn()
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute(sql, params)
+                result = (int(cur.lastrowid or 0), int(cur.rowcount))
+                cur.execute("COMMIT")
+                return result
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def _kv_get_sync(self, key: str) -> Any:
+        with self._lock:
+            row = self._require_conn().execute(
+                "SELECT value_json FROM kv_settings WHERE key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row["value_json"])
+        except ValueError:
+            return None
+
+    async def kv_get(self, key: str) -> Any:
+        return await asyncio.to_thread(self._kv_get_sync, key)
+
+    async def kv_set(self, key: str, value: Any) -> None:
+        await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(value, ensure_ascii=False), utc_now_iso()),
+        )
+
+    async def insert_history_sample(
+        self,
+        ts: int,
+        temp_c: float | None,
+        hum_pct: float | None,
+        gas_raw: int | None,
+        pir: bool,
+    ) -> None:
+        await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT OR REPLACE INTO sensor_history (ts, temp_c, hum_pct, gas_raw, pir)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(ts), temp_c, hum_pct, gas_raw, 1 if pir else 0),
+        )
+
+    async def prune_history(self, older_than_ts: int) -> int:
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, "DELETE FROM sensor_history WHERE ts < ?", (int(older_than_ts),)
+        )
+        return count
+
+    def _get_history_sync(self, since_ts: int, bucket_sec: int) -> list[dict[str, Any]]:
+        bucket_sec = max(60, int(bucket_sec))
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT (ts / ?) * ? AS bucket,
+                       AVG(temp_c) AS temp_c,
+                       AVG(hum_pct) AS hum_pct,
+                       AVG(gas_raw) AS gas_raw,
+                       MAX(pir) AS pir,
+                       COUNT(*) AS samples
+                FROM sensor_history
+                WHERE ts >= ?
+                GROUP BY bucket
+                ORDER BY bucket ASC
+                """,
+                (bucket_sec, bucket_sec, int(since_ts)),
+            ).fetchall()
+        return [
+            {
+                "ts": int(r["bucket"]),
+                "temp_c": round(r["temp_c"], 1) if r["temp_c"] is not None else None,
+                "hum_pct": round(r["hum_pct"], 1) if r["hum_pct"] is not None else None,
+                "gas_raw": int(round(r["gas_raw"])) if r["gas_raw"] is not None else None,
+                "pir": bool(r["pir"]),
+                "samples": int(r["samples"]),
+            }
+            for r in rows
+        ]
+
+    async def get_history(self, since_ts: int, bucket_sec: int) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_history_sync, since_ts, bucket_sec)
+
+    def _get_events_sync(self, limit: int, severity: str | None) -> list[dict[str, Any]]:
+        sql = "SELECT id, timestamp, rule, severity, message, acknowledged FROM events"
+        params: tuple[Any, ...] = ()
+        if severity:
+            sql += " WHERE severity = ?"
+            params = (severity,)
+        sql += " ORDER BY id DESC LIMIT ?"
+        with self._lock:
+            rows = self._require_conn().execute(sql, (*params, int(limit))).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "timestamp": str(r["timestamp"]),
+                "rule": str(r["rule"]),
+                "severity": str(r["severity"]),
+                "message": str(r["message"]),
+                "acknowledged": bool(r["acknowledged"]),
+            }
+            for r in rows
+        ]
+
+    async def get_events(self, limit: int = 100, severity: str | None = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._get_events_sync, limit, severity)
+
+    @staticmethod
+    def _note_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(r["id"]),
+            "kind": str(r["kind"]),
+            "title": str(r["title"]),
+            "body": str(r["body"]),
+            "priority": str(r["priority"]),
+            "due_at": r["due_at"],
+            "done": bool(r["done"]),
+            "reminded": bool(r["reminded"]),
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+        }
+
+    def _list_notes_sync(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT * FROM notes
+                ORDER BY done ASC,
+                         CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC,
+                         due_at ASC,
+                         CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+                         id DESC
+                """
+            ).fetchall()
+        return [self._note_row_to_dict(r) for r in rows]
+
+    async def list_notes(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_notes_sync)
+
+    def _get_note_sync(self, note_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._require_conn().execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        return self._note_row_to_dict(row) if row is not None else None
+
+    async def get_note(self, note_id: int) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_note_sync, note_id)
+
+    async def create_note(
+        self, kind: str, title: str, body: str, priority: str, due_at: str | None
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        note_id, _ = await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT INTO notes (kind, title, body, priority, due_at, done, reminded, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+            """,
+            (kind, title, body, priority, due_at, now, now),
+        )
+        note = await self.get_note(note_id)
+        assert note is not None
+        return note
+
+    async def update_note(self, note_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = ("kind", "title", "body", "priority", "due_at", "done", "reminded")
+        sets: list[str] = []
+        params: list[Any] = []
+        for key in allowed:
+            if key in fields:
+                value = fields[key]
+                if key in ("done", "reminded"):
+                    value = 1 if value else 0
+                sets.append(f"{key} = ?")
+                params.append(value)
+        if not sets:
+            return await self.get_note(note_id)
+        sets.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(note_id)
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, f"UPDATE notes SET {', '.join(sets)} WHERE id = ?", tuple(params)
+        )
+        if count == 0:
+            return None
+        return await self.get_note(note_id)
+
+    async def delete_note(self, note_id: int) -> bool:
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, "DELETE FROM notes WHERE id = ?", (note_id,)
+        )
+        return count > 0
+
+    def _list_due_reminders_sync(self, now_iso: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._require_conn().execute(
+                """
+                SELECT * FROM notes
+                WHERE done = 0 AND reminded = 0 AND due_at IS NOT NULL AND due_at <= ?
+                ORDER BY due_at ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+        return [self._note_row_to_dict(r) for r in rows]
+
+    async def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_due_reminders_sync, now_iso)

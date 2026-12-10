@@ -125,6 +125,9 @@ class EdgeGuardHub:
         self.ws_clients: set[WebSocket] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
+        # Panoul Smart Home (edgeguard.home.HomeController), atașat din api.py
+        self.home: Any = None
+
     def _load_profiles(self) -> dict[str, Any]:
         if not PROFILES_PATH.is_file():
             raise FileNotFoundError(f"Fișierul profiles.json lipsește la {PROFILES_PATH}")
@@ -903,6 +906,7 @@ class EdgeGuardHub:
                     "watchdog_timeout_sec": int(self.current_watchdog_timeout()),
                 },
             },
+            "home": await self.home.build_snapshot() if self.home is not None else None,
         }
 
     async def broadcast_state(self) -> None:

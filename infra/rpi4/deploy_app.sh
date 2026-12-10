@@ -100,4 +100,12 @@ if [[ -d "${REPO_ROOT}/kiosk" ]]; then
   chown -R "${LINUX_USER}:${LINUX_USER}" "${INSTALL_DIR}/kiosk"
 fi
 
+# Panoul Smart Home multi-pagină (servit de hub la /app/)
+if [[ -d "${REPO_ROOT}/frontend" ]]; then
+  install -d -o "${LINUX_USER}" -g "${LINUX_USER}" -m 755 "${INSTALL_DIR}/frontend"
+  rm -rf "${INSTALL_DIR}/frontend/"*
+  cp -a "${REPO_ROOT}/frontend/." "${INSTALL_DIR}/frontend/"
+  chown -R "${LINUX_USER}:${LINUX_USER}" "${INSTALL_DIR}/frontend"
+fi
+
 echo "OK: Deploy aplicatie finalizat in ${INSTALL_DIR} (date locale: ${DATA_DIR})."
