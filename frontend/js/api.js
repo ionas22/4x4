@@ -14,6 +14,10 @@ async function request(method, path, body) {
     if (Array.isArray(detail)) detail = detail.map((d) => d.msg).join('; ');
     const err = new Error(detail || `Eroare ${res.status}`);
     err.status = res.status;
+    if (res.status === 403 && data && data.required_level) {
+      err.accessDenied = true;
+      document.dispatchEvent(new CustomEvent('access:denied', { detail: data }));
+    }
     throw err;
   }
   return data;

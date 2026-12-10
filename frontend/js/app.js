@@ -1,9 +1,10 @@
 // Punct de intrare: scalare scenă, bară laterală, router pe hash, banner alarmă, notificări live.
 import { api, live } from './api.js';
+import { can, currentAccess, initActivityPing, LEVEL_NAMES, lockNow, openUnlock } from './access.js';
 import { icon } from './icons.js';
 import { osk } from './keyboard.js';
 import { homeSettings } from './settings-store.js';
-import { $, esc, guard, PROFILE_LABELS, ruleLabel, setTimezone, toast } from './ui.js';
+import { $, esc, guard, openModal, ruleLabel, setTimezone, toast } from './ui.js';
 
 import dashboard from './pages/dashboard.js';
 import climate from './pages/climate.js';
@@ -11,16 +12,21 @@ import weather from './pages/weather.js';
 import alerts from './pages/alerts.js';
 import notes from './pages/notes.js';
 import settings from './pages/settings.js';
+import cards from './pages/cards.js';
 
-const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings };
+const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards };
+// [id, pictogramă, etichetă, nivel minim]
 const NAV = [
-  ['acasa', 'home', 'Acasă'],
-  ['climat', 'thermo', 'Climat'],
-  ['vreme', 'cloud', 'Vreme'],
-  ['alerte', 'bell', 'Alerte'],
-  ['notite', 'notes', 'Notițe'],
-  ['setari', 'settings', 'Setări'],
+  ['acasa', 'home', 'Acasă', 'guest'],
+  ['climat', 'thermo', 'Climat', 'user'],
+  ['vreme', 'cloud', 'Vreme', 'user'],
+  ['alerte', 'bell', 'Alerte', 'guest'],
+  ['notite', 'notes', 'Notițe', 'user'],
+  ['setari', 'settings', 'Setări', 'admin'],
 ];
+const PAGE_LEVEL = { ...Object.fromEntries(NAV.map(([id, , , lvl]) => [id, lvl])), cartele: 'admin' };
+// Sub-pagini evidențiate în bara laterală sub pagina părinte
+const NAV_PARENT = { cartele: 'setari' };
 
 const stage = $('#stage');
 const pageEl = $('#page');
@@ -42,10 +48,10 @@ fit();
 // --------------------------------------------------------------- Sidebar
 function renderSidebar() {
   sidebar.innerHTML = `
-    <div class="avatar" id="sb-avatar">S</div>
-    <div class="avatar-name" id="sb-name">Senior</div>
+    <button class="avatar" id="sb-avatar"></button>
+    <div class="avatar-name" id="sb-name"></div>
     <nav class="nav">${NAV.map(([id, ic, label]) => `
-      <a href="#/${id}" data-id="${id}" title="${label}" aria-label="${label}">${icon(ic)}<span class="badge hidden"></span></a>`).join('')}
+      <a href="#/${id}" data-id="${id}" title="${label}" aria-label="${label}">${icon(ic)}<span class="badge hidden"></span><span class="nav-lock hidden">${icon('lock')}</span></a>`).join('')}
     </nav>
     <div class="nav-spacer"></div>
     <div class="side-pill">
@@ -55,8 +61,17 @@ function renderSidebar() {
     </div>`;
   $('#sb-alarm').addEventListener('click', async () => {
     const a = live.state?.alarm;
-    if (a?.active) await guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
+    if (a?.active && can('user')) await guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
     else location.hash = '#/alerte';
+  });
+  $('#sb-avatar').addEventListener('click', openSessionMenu);
+  // Paginile blocate deschid fereastra de deblocare în loc să navigheze.
+  sidebar.querySelector('.nav').addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-id]');
+    if (a && !can(PAGE_LEVEL[a.dataset.id])) {
+      e.preventDefault();
+      openUnlock(PAGE_LEVEL[a.dataset.id], `Pagina „${a.title}” necesită o cartelă de ${LEVEL_NAMES[PAGE_LEVEL[a.dataset.id]].toLowerCase()}.`);
+    }
   });
   $('#sb-conn').addEventListener('click', () => { location.hash = '#/setari'; });
   $('#sb-osk').addEventListener('click', () => {
@@ -71,10 +86,39 @@ function updateOskButton() {
   $('#sb-osk')?.classList.toggle('ok', osk.enabled);
 }
 
+function openSessionMenu() {
+  const acc = currentAccess();
+  if (!acc.session && !acc.setup_mode) { openUnlock('user', 'Deblochează panoul pentru acces la toate funcțiile tale.'); return; }
+  const mins = acc.expires_in_sec != null ? Math.ceil(acc.expires_in_sec / 60) : null;
+  openModal(`
+    <h3>${esc(acc.session?.label || LEVEL_NAMES[acc.level])}</h3>
+    <div class="small muted" style="line-height:1.5">${acc.setup_mode
+      ? 'Mod configurare: nu există încă nicio cartelă de administrator, deci panoul este deschis complet. Înrolează o cartelă în Setări → Cartele RFID.'
+      : `Nivel: <b style="color:#fff">${esc(LEVEL_NAMES[acc.level])}</b>${mins != null ? ` · se blochează automat în ${mins} min fără activitate` : ''}.`}</div>
+    <div class="foot">
+      <button class="btn ghost" data-a="close">Închide</button>
+      ${acc.setup_mode ? '<button class="btn primary" data-a="cards">Cartele RFID</button>' : `<button class="btn accent" data-a="lock">${icon('lock')}Blochează acum</button>`}
+    </div>`, (m, close) => {
+    m.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (!a) return;
+      close();
+      if (a === 'lock') lockNow();
+      if (a === 'cards') location.hash = '#/setari';
+    });
+  });
+}
+
 function updateSidebar(s) {
-  const prof = s?.active_profile || 'senior';
-  $('#sb-avatar').textContent = (PROFILE_LABELS[prof] || prof)[0];
-  $('#sb-name').textContent = PROFILE_LABELS[prof] || prof;
+  const acc = s?.access || currentAccess();
+  const avatar = $('#sb-avatar');
+  const label = acc.session?.label || (acc.setup_mode ? 'Configurare' : (acc.level === 'guest' ? 'Dashboard' : LEVEL_NAMES[acc.level]));
+  avatar.className = `avatar lvl-${acc.level} ${acc.setup_mode ? 'setup' : ''}`;
+  avatar.innerHTML = acc.session ? esc(label.trim()[0]?.toUpperCase() || '?') : icon(acc.setup_mode ? 'settings' : 'lock');
+  $('#sb-name').textContent = label.length > 11 ? `${label.slice(0, 10)}…` : label;
+  sidebar.querySelectorAll('.nav a').forEach((a) => {
+    a.querySelector('.nav-lock').classList.toggle('hidden', can(PAGE_LEVEL[a.dataset.id]));
+  });
 
   const unread = (s?.events || []).filter((e) => !e.acknowledged).length;
   const notesInfo = s?.home?.notes;
@@ -100,7 +144,13 @@ function setBadge(id, n) {
 
 // ---------------------------------------------------------------- Router
 function route() {
-  const id = (location.hash.replace(/^#\/?/, '').split('?')[0]) || 'acasa';
+  let id = (location.hash.replace(/^#\/?/, '').split('?')[0]) || 'acasa';
+  if (live.state && PAGES[id] && !can(PAGE_LEVEL[id])) {
+    // Fără nivelul necesar: rămânem pe pagina principală și cerem cartela.
+    if (live.state) openUnlock(PAGE_LEVEL[id]);
+    id = 'acasa';
+    history.replaceState(null, '', '#/acasa');
+  }
   const page = PAGES[id] || dashboard;
   const pid = PAGES[id] ? id : 'acasa';
   if (pid === currentId) return;
@@ -109,7 +159,7 @@ function route() {
   $('#modal-root').innerHTML = '';
   pageEl.innerHTML = '';
   currentId = pid;
-  sidebar.querySelectorAll('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.id === pid));
+  sidebar.querySelectorAll('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.id === (NAV_PARENT[pid] || pid)));
   current = page.mount(pageEl, { navigate: (h) => { location.hash = h; } });
   if (live.state) current?.update?.(live.state);
 }
@@ -127,10 +177,22 @@ function handleState(s) {
     const rules = (a.active_rules || []).map(ruleLabel).join(', ');
     slot.innerHTML = `<div class="alarm-banner">${icon('alert')}
       <div>Alarmă ${a.level === 'critical' ? 'CRITICĂ' : 'activă'}${rules ? ` · ${esc(rules)}` : ''}</div>
-      <button class="btn sm" id="banner-ack">Confirmă</button></div>`;
-    $('#banner-ack').onclick = () => guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
+      <button class="btn sm" id="banner-ack">${can('user') ? 'Confirmă' : 'Vezi'}</button></div>`;
+    $('#banner-ack').onclick = () => {
+      if (can('user')) guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
+      else location.hash = '#/alerte';
+    };
+  } else if (s?.access?.setup_mode) {
+    slot.innerHTML = `<button class="setup-banner" id="setup-banner">${icon('fingerprint')}Mod configurare: înrolează o cartelă de administrator pentru a activa blocarea</button>`;
+    $('#setup-banner').onclick = () => { location.hash = '#/setari'; };
   } else {
     slot.innerHTML = '';
+  }
+
+  // Dacă sesiunea a expirat pe o pagină restricționată, revenim pe pagina principală.
+  if (currentId && !can(PAGE_LEVEL[currentId])) {
+    location.hash = '#/acasa';
+    toast('Panoul este în modul dashboard — pagina necesită o cartelă', 'info');
   }
 
   const events = s?.events || [];
@@ -157,6 +219,7 @@ function handleState(s) {
 
 // ---------------------------------------------------------------- Pornire
 renderSidebar();
+initActivityPing(stage);
 osk.init($('#osk'), stage);
 homeSettings.load().catch(() => {});
 live.subscribe(handleState);

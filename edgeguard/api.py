@@ -15,10 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from edgeguard.config import (
     CONTROL_EXACT_PATHS,
     CONTROL_PREFIX_PATHS,
-    FORBIDDEN_ROOT_INDEX_HTML,
+    FIXED_PROFILE,
     FRONTEND_DIR,
-    INDEX_HTML_PATH,
-    KIOSK_DEFAULT_HTML_PATH,
     VISION_LATEST_FRAME_ENDPOINT,
     is_loopback_ip,
     is_telemetry_ip_allowed,
@@ -28,10 +26,13 @@ from edgeguard.config import (
 )
 from edgeguard.models import (
     CalibrateMqIn,
+    CodeSetIn,
     DemoModeUpdateIn,
     HomeSettingsIn,
+    LightsIn,
     NoteCreateIn,
     NoteUpdateIn,
+    PinIn,
     PolicyUpdateIn,
     ProfileUpdateIn,
     RelayControlIn,
@@ -39,9 +40,11 @@ from edgeguard.models import (
     RfidCardDeleteIn,
     TelemetryIn,
     TelemetryOut,
+    ThermostatQuickIn,
     VisionIn,
     VisionOut,
 )
+from edgeguard.access import LEVEL_LABELS, PanelAccess, has_level, required_level
 from edgeguard.home import HomeController, normalize_iso_utc
 from edgeguard.rules import EdgeGuardHub
 from edgeguard.store import SQLiteStore
@@ -54,12 +57,20 @@ store = SQLiteStore()
 hub = EdgeGuardHub(store)
 home = HomeController(hub, store)
 hub.home = home
+access = PanelAccess(store)
+hub.access = access
 stop_bg_event = asyncio.Event()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await store.initialize()
+    await access.refresh_cards()
+    await access.load_code()
+    if FIXED_PROFILE and FIXED_PROFILE in hub.profiles_doc.get("profiles", {}) and hub.active_profile != FIXED_PROFILE:
+        logger.info("Profil fixat la '%s' (era '%s').", FIXED_PROFILE, hub.active_profile)
+        hub.active_profile = FIXED_PROFILE  # type: ignore[assignment]
+        await hub.save_runtime_state()
     await home.load()
     tasks = [
         asyncio.create_task(home.control_loop(stop_bg_event)),
@@ -106,6 +117,26 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
                 status_code=403,
                 content={"detail": "Acces interzis: ruta acceptă exclusiv localhost (127.0.0.1/::1)."},
             )
+        # Nivel de acces al panoului (mod dashboard / utilizator / admin, deblocat cu RFID)
+        needed = required_level(request.method, path)
+        current = access.effective_level()
+        if not has_level(current, needed):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": f"Acces restricționat: necesită cartelă de {LEVEL_LABELS[needed].lower()}.",
+                    "required_level": needed,
+                    "level": current,
+                },
+            )
+        # Configurarea cartelelor cere, în plus, codul de admin introdus recent.
+        if path.startswith("/api/rfid/") and not access.rfid_config_open():
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Configurarea cartelelor necesită codul de admin.", "code_required": True},
+            )
+        if request.method != "GET" and current != "guest":
+            access.touch()
         response = await call_next(request)
         if path.startswith("/app"):
             # Kiosk-ul trebuie să preia imediat fișierele noi după un deploy (revalidare ETag).
@@ -149,25 +180,9 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
 
 
 @app.get("/")
-async def serve_kiosk_index():
-    for candidate in (INDEX_HTML_PATH, KIOSK_DEFAULT_HTML_PATH):
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if resolved == FORBIDDEN_ROOT_INDEX_HTML:
-            logger.warning(
-                "Refuz servirea %s (intrare Vite din rădăcină); fallback către %s",
-                candidate,
-                KIOSK_DEFAULT_HTML_PATH,
-            )
-            continue
-        if resolved.is_file():
-            return FileResponse(str(resolved), media_type="text/html")
-    return HTMLResponse(
-        content="<!doctype html><html><body><h1>EdgeGuard Core Hub</h1><p>Așteptare kiosk/index.html.</p></body></html>",
-        status_code=200,
-    )
+async def serve_root() -> RedirectResponse:
+    """Kiosk-ul vechi a fost înlocuit de panoul multi-pagină de la /app/."""
+    return RedirectResponse(url="/app/", status_code=307)
 
 
 @app.get("/health")
@@ -369,6 +384,10 @@ async def get_home_settings() -> dict[str, Any]:
 
 @app.put("/api/home/settings")
 async def put_home_settings(body: HomeSettingsIn) -> dict[str, Any]:
+    if access.effective_level() != "admin" and (
+        body.room_name != home.settings.room_name or body.timezone != home.settings.timezone
+    ):
+        raise HTTPException(status_code=403, detail="Numele camerei și fusul orar pot fi schimbate doar de administrator.")
     if not home.validate_timezone(body.timezone):
         raise HTTPException(status_code=422, detail=f"Fus orar necunoscut: {body.timezone}")
     c = body.comfort
@@ -480,3 +499,109 @@ async def redirect_app() -> RedirectResponse:
 
 if FRONTEND_DIR.is_dir():
     app.mount("/app", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+
+
+# =============================================================================
+# Acces panou (RFID / PIN) și comenzile de bază din modul dashboard
+# =============================================================================
+
+
+@app.get("/api/access")
+async def get_access() -> dict[str, Any]:
+    return access.snapshot()
+
+
+@app.post("/api/access/ping")
+async def post_access_ping() -> dict[str, Any]:
+    access.touch()
+    return access.snapshot()
+
+
+@app.post("/api/access/logout")
+async def post_access_logout() -> dict[str, Any]:
+    access.logout()
+    await hub.broadcast_state()
+    return access.snapshot()
+
+
+@app.post("/api/access/pin")
+async def post_access_pin(body: PinIn) -> Any:
+    result = access.check_pin(body.pin)
+    if result == "disabled":
+        raise HTTPException(status_code=404, detail="Codul de admin nu este setat încă.")
+    if result == "locked":
+        raise HTTPException(status_code=429, detail="Prea multe încercări greșite. Încearcă din nou peste un minut.")
+    if result == "bad":
+        raise HTTPException(status_code=401, detail="PIN incorect.")
+    await store.insert_event(
+        rule="panel_login", severity="info", message="Panou deblocat cu PIN de administrator.", acknowledged=True
+    )
+    await hub.broadcast_state()
+    return access.snapshot()
+
+
+@app.post("/api/home/lights")
+async def post_home_lights(body: LightsIn) -> dict[str, Any]:
+    """Lumini (demonstrativ): comandă releul D6 — HOLD_OPEN = aprins, LOCK = stins."""
+    result = await hub.control_relay(
+        action="HOLD_OPEN" if body.on else "LOCK",
+        reason=f"Lumini {'aprinse' if body.on else 'stinse'} din panou (releu D6).",
+    )
+    return {"ok": True, "on": body.on, "relay_cmd": result["relay_cmd"]}
+
+
+@app.put("/api/home/thermostat")
+async def put_home_thermostat(body: ThermostatQuickIn) -> dict[str, Any]:
+    """Setări rapide de temperatură (disponibile și în modul dashboard): mod și țintă pentru perioada activă."""
+    new = home.settings.model_copy(deep=True)
+    if body.mode is not None:
+        new.thermostat.mode = body.mode
+    if body.target_c is not None:
+        if home.schedule_state()["period"] == "eco":
+            new.thermostat.eco_target_c = body.target_c
+        else:
+            new.thermostat.target_c = body.target_c
+    await home.update_settings(new)
+    return home.evaluate_thermostat()
+
+
+@app.post("/api/access/code/verify")
+async def post_access_code_verify(body: PinIn) -> Any:
+    """Deschide configurarea cartelelor RFID pentru 10 minute (necesită nivel admin + cod)."""
+    result = access.verify_code(body.pin)
+    if result == "disabled":
+        raise HTTPException(status_code=409, detail="Codul de admin nu este setat încă.")
+    if result == "locked":
+        raise HTTPException(status_code=429, detail="Prea multe încercări greșite. Încearcă din nou peste un minut.")
+    if result == "bad":
+        raise HTTPException(status_code=401, detail="Cod incorect.")
+    access.open_rfid_config()
+    await hub.broadcast_state()
+    return access.snapshot()
+
+
+@app.post("/api/access/code/set")
+async def post_access_code_set(body: CodeSetIn) -> Any:
+    """Setează (prima dată) sau schimbă codul de admin; schimbarea cere codul curent."""
+    if access.code_configured:
+        if body.current_code is None:
+            raise HTTPException(status_code=401, detail="Introdu codul curent.")
+        result = access.verify_code(body.current_code)
+        if result == "locked":
+            raise HTTPException(status_code=429, detail="Prea multe încercări greșite. Încearcă din nou peste un minut.")
+        if result != "ok":
+            raise HTTPException(status_code=401, detail="Codul curent este incorect.")
+    await access.set_code(body.new_code)
+    access.open_rfid_config()
+    await store.insert_event(
+        rule="admin_code_changed", severity="info", message="Codul de admin a fost setat/schimbat.", acknowledged=True
+    )
+    await hub.broadcast_state()
+    return access.snapshot()
+
+
+@app.post("/api/access/code/close")
+async def post_access_code_close() -> dict[str, Any]:
+    access.rfid_config_until_mono = None
+    await hub.broadcast_state()
+    return access.snapshot()

@@ -363,7 +363,11 @@ def process_serial_line(
 
     # Liniile de diagnostic din Arduino incep cu '#'
     if line.startswith("#"):
-        logger.debug("MEGA: %s", line)
+        # Diagnosticul RC522/RFID și erorile sunt vizibile în jurnal (restul doar la debug)
+        if any(key in line for key in ("RC522", "RFID", "EROARE")):
+            logger.info("MEGA: %s", line)
+        else:
+            logger.debug("MEGA: %s", line)
         return None
 
     if not line.startswith("{"):

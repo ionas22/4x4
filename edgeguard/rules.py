@@ -125,8 +125,10 @@ class EdgeGuardHub:
         self.ws_clients: set[WebSocket] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
-        # Panoul Smart Home (edgeguard.home.HomeController), atașat din api.py
+        # Panoul Smart Home (edgeguard.home.HomeController) și accesul pe niveluri
+        # (edgeguard.access.PanelAccess), atașate din api.py
         self.home: Any = None
+        self.access: Any = None
 
     def _load_profiles(self) -> dict[str, Any]:
         if not PROFILES_PATH.is_file():
@@ -452,6 +454,17 @@ class EdgeGuardHub:
         if entry:
             # Card autorizat -> comandă one-shot UNLOCK:10000 către Arduino (fără a afecta CareLedger)
             self.pending_relay_cmd = "UNLOCK:10000"
+            # Doar cartelele înrolate în SQLite deblochează panoul (nu și cele demo din profiles.json)
+            if db_card is not None and self.access is not None:
+                level = self.access.login_card(uid, role, label)
+                if level is not None:
+                    await self.store.insert_event(
+                        rule="panel_login",
+                        severity="info",
+                        message=f"Panou deblocat cu cartela: {label} ({'Administrator' if level == 'admin' else 'Utilizator'})",
+                        acknowledged=True,
+                        details={"uid": uid, "role": role, "level": level},
+                    )
             if uid in self.careledger_active_sessions:
                 started = self.careledger_active_sessions.pop(uid)
                 duration_s = int(max(0.0, now_mono - started["started_mono"]))
@@ -743,6 +756,7 @@ class EdgeGuardHub:
         self,
         action: Literal["UNLOCK", "HOLD_OPEN", "LOCK"],
         duration_ms: int = 10000,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         if action == "UNLOCK":
             cmd = f"UNLOCK:{int(duration_ms)}"
@@ -759,7 +773,7 @@ class EdgeGuardHub:
         await self.store.insert_event(
             rule="relay_manual",
             severity="info",
-            message=f"Comandă manuală releu/ușă: {cmd}",
+            message=reason or f"Comandă manuală releu/ușă: {cmd}",
             acknowledged=True,
             details={"action": action, "duration_ms": duration_ms, "relay_cmd": cmd},
         )
@@ -781,6 +795,12 @@ class EdgeGuardHub:
         card = await self.store.upsert_rfid_card(uid, label, role)
         if self.last_unknown_rfid == uid:
             self.last_unknown_rfid = None
+        if self.access is not None:
+            was_setup = self.access.setup_mode
+            await self.access.refresh_cards()
+            # Prima cartelă de admin activează blocarea: cine a înrolat-o rămâne autentificat.
+            if was_setup and not self.access.setup_mode:
+                self.access.login("admin", label, via="enroll", uid=uid, role=role)
         await self.store.insert_event(
             rule="rfid_enrolled",
             severity="info",
@@ -794,6 +814,10 @@ class EdgeGuardHub:
     async def delete_rfid_card(self, uid_raw: str) -> dict[str, Any]:
         uid = uid_raw.strip().upper()
         deleted = await self.store.delete_rfid_card(uid)
+        if deleted and self.access is not None:
+            await self.access.refresh_cards()
+            if self.access.session and self.access.session.get("uid") == uid:
+                self.access.logout()
         if deleted:
             await self.store.insert_event(
                 rule="rfid_revoked",
@@ -857,7 +881,7 @@ class EdgeGuardHub:
         effective_relay_active = bool(self.relay_active or hw_relay or hw_gas_alarm)
         effective_relay_source = "fail_safe" if hw_gas_alarm else self.relay_source
 
-        return {
+        snapshot = {
             "type": msg_type,
             "timestamp": utc_now_iso(),
             "active_profile": self.active_profile,
@@ -907,7 +931,16 @@ class EdgeGuardHub:
                 },
             },
             "home": await self.home.build_snapshot() if self.home is not None else None,
+            "access": self.access.snapshot() if self.access is not None else None,
         }
+        # În modul dashboard nu expunem cartelele, CareLedger sau sarcinile personale.
+        if self.access is not None and snapshot["access"]["level"] == "guest":
+            snapshot["rfid_cards"] = []
+            snapshot["careledger_active"] = []
+            snapshot["last_unknown_rfid"] = None
+            if snapshot["home"]:
+                snapshot["home"]["notes"]["upcoming"] = []
+        return snapshot
 
     async def broadcast_state(self) -> None:
         if not self.ws_clients:

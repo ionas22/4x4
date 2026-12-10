@@ -44,7 +44,6 @@ fi
 # 2. Directoare runtime si stocare locala fallback (/var/lib/edge_guard)
 install -d -o "${LINUX_USER}" -g "${LINUX_USER}" -m 755 \
   "${INSTALL_DIR}" \
-  "${INSTALL_DIR}/kiosk" \
   "${INSTALL_DIR}/scripts" \
   "${DATA_DIR}" \
   "${DATA_DIR}/snapshots"
@@ -95,10 +94,8 @@ for exec_file in serial_bridge.py verify_demo.sh sim_node.py; do
   fi
 done
 
-if [[ -d "${REPO_ROOT}/kiosk" ]]; then
-  cp -a "${REPO_ROOT}/kiosk/." "${INSTALL_DIR}/kiosk/"
-  chown -R "${LINUX_USER}:${LINUX_USER}" "${INSTALL_DIR}/kiosk"
-fi
+# Kiosk-ul vechi (kiosk/index.html) a fost înlocuit de /app/; îl curățăm din instalare.
+rm -rf "${INSTALL_DIR}/kiosk"
 
 # Panoul Smart Home multi-pagină (servit de hub la /app/)
 if [[ -d "${REPO_ROOT}/frontend" ]]; then

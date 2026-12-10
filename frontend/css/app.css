@@ -775,3 +775,53 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 @keyframes slide-up { from { transform: translateY(100%); } }
 
 .osk[hidden] { display: none; }
+
+/* ------------------------------------------------- Acces panou (RFID) */
+.avatar { border: 0; color: #fff; cursor: pointer; }
+.avatar svg { width: 18px; height: 18px; }
+.avatar.lvl-guest { background: linear-gradient(135deg, #3a3c44, #25262c); box-shadow: 0 0 0 2px var(--panel), 0 0 0 3.5px rgba(255,255,255,.25); }
+.avatar.lvl-user { background: linear-gradient(135deg, var(--blue), var(--blue-2)); }
+.avatar.lvl-admin { background: linear-gradient(135deg, var(--orange), var(--pink)); }
+.avatar.setup { background: linear-gradient(135deg, var(--yellow), var(--orange)); color: #1b1c21; }
+.nav-lock { position: absolute; right: 3px; bottom: 4px; width: 13px; height: 13px; color: var(--muted); }
+.nav-lock svg { width: 11px; height: 11px; }
+.nav a:has(.nav-lock:not(.hidden)) > svg:first-child { opacity: .45; }
+#banner-slot:has(.setup-banner) { top: auto; bottom: 14px; }
+.setup-banner {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 32px; padding: 0 14px;
+  border-radius: 16px;
+  background: rgba(255, 209, 59, .95); color: #1b1c21;
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35);
+}
+.setup-banner svg { width: 15px; height: 15px; }
+.rfid-orb {
+  width: 84px; height: 84px; margin: 4px auto 0;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  color: #fff;
+  background: radial-gradient(circle at 35% 30%, #ffb347, #ff6a1a 70%);
+  box-shadow: 0 0 0 10px rgba(255,138,31,.12), 0 0 0 22px rgba(255,138,31,.06), 0 10px 30px rgba(255,110,30,.45);
+  animation: orb 1.8s ease-in-out infinite;
+}
+.rfid-orb svg { width: 40px; height: 40px; }
+@keyframes orb { 0%,100% { box-shadow: 0 0 0 8px rgba(255,138,31,.14), 0 0 0 18px rgba(255,138,31,.06), 0 10px 30px rgba(255,110,30,.45); } 50% { box-shadow: 0 0 0 14px rgba(255,138,31,.1), 0 0 0 28px rgba(255,138,31,.04), 0 10px 30px rgba(255,110,30,.45); } }
+.pin-box { display: flex; flex-direction: column; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; }
+.pin-dots { height: 22px; font-size: 22px; letter-spacing: 6px; display: grid; place-items: center; }
+.pin-pad { display: grid; grid-template-columns: repeat(3, 64px); gap: 8px; }
+.pin-pad button { height: 40px; border-radius: 12px; background: var(--card-2); font-size: 16px; font-weight: 600; display: grid; place-items: center; }
+.pin-pad button svg { width: 18px; height: 18px; }
+.pin-pad button.ok { background: var(--blue-2); font-size: 13px; }
+.device.locked { opacity: .55; }
+.device.locked .top .switch { display: none; }
+.locked-card { display: flex; align-items: center; gap: 12px; }
+.locked-card .lk { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--card-2); color: var(--muted); flex: none; }
+.locked-card .lk svg { width: 18px; height: 18px; }
+.card-row { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 12px; background: var(--card-2); }
+.card-row + .card-row { margin-top: 6px; }
+.role-pill { font-size: 9.5px; font-weight: 600; padding: 3px 8px; border-radius: 8px; }
+.role-pill.admin { background: rgba(255,63,129,.16); color: #ff8fb4; }
+.role-pill.user { background: rgba(35,180,255,.14); color: #8fd6ff; }
+.nav a .nav-lock svg { width: 11px; height: 11px; filter: none; }
+.pin-dots .tiny { letter-spacing: normal; }

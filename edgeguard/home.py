@@ -478,6 +478,7 @@ class HomeController:
             try:
                 if self.hub.sensors.get("pir"):
                     self._pir_seen_since_sample = True
+                expired = bool(self.hub.access and self.hub.access.expire_if_needed())
                 before = self.thermo_demand
                 self.evaluate_thermostat()
                 fired = await self.check_comfort()
@@ -500,7 +501,7 @@ class HomeController:
                     last_prune = now_wall
                     await self.store.prune_history(int(now_wall - HISTORY_RETENTION_SEC))
 
-                if fired or before != self.thermo_demand:
+                if fired or expired or before != self.thermo_demand:
                     await self.hub.broadcast_state()
             except Exception as exc:  # pragma: no cover - bucla nu trebuie să moară
                 logger.exception("Eroare în bucla panoului smart home: %s", exc)

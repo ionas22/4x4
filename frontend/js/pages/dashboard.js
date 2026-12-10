@@ -1,7 +1,7 @@
 // Pagina principală — replică layout-ul din design, alimentată din senzorii reali ai hub-ului.
 import { api } from '../api.js';
+import { can, currentAccess, lockNow, openUnlock } from '../access.js';
 import { icon, wxIcon } from '../icons.js';
-import { homeSettings } from '../settings-store.js';
 import {
   $, barChartSvg, bindDial, clamp, debounce, dialSvg, dueLabel, esc, fmt0, fmt1, fmtDate, fmtDuration,
   guard, isNum, localParts, PALETTE, selectHtml, switchHtml, toast,
@@ -119,6 +119,7 @@ export default {
     let dialTarget = null;
     let dialDragging = false;
     const busy = new Set();
+    let lastCanUser = null;
     const timers = [];
 
     // ----------------------------------------------------------- cameră live
@@ -126,13 +127,25 @@ export default {
     let camOk = false;
     cam.onload = () => { camOk = true; cam.classList.add('ready'); $('#d-live', root).classList.add('on'); $('#d-live span', root).textContent = 'LIVE'; };
     cam.onerror = () => { camOk = false; cam.classList.remove('ready'); $('#d-live', root).classList.remove('on'); $('#d-live span', root).textContent = 'Cameră offline'; };
-    const refreshCam = () => { cam.src = `/api/vision/frame?t=${Date.now()}`; };
+    const refreshCam = () => {
+      // Camera live este vizibilă doar după deblocarea cu cartelă (nu în modul dashboard).
+      if (!can('user')) {
+        camOk = false;
+        cam.removeAttribute('src');
+        cam.classList.remove('ready');
+        $('#d-live', root).classList.remove('on');
+        $('#d-live span', root).textContent = 'Cameră blocată';
+        return;
+      }
+      cam.src = `/api/vision/frame?t=${Date.now()}`;
+    };
+    const go = (hash, level = 'user') => (can(level) ? navigate(hash) : openUnlock(level));
     refreshCam();
     let camTick = 0;
     // Cât timp camera răspunde: cadru nou la 3s; altfel reîncercăm rar (la 15s).
     timers.push(setInterval(() => { if (camOk || ++camTick % 5 === 0) refreshCam(); }, 3000));
-    $('#d-go', root).onclick = () => navigate('#/climat');
-    $('#d-hist-more', root).onclick = () => navigate('#/climat');
+    $('#d-go', root).onclick = () => go('#/climat');
+    $('#d-hist-more', root).onclick = () => go('#/climat');
 
     // -------------------------------------------------------------- istoric
     async function loadHistory() {
@@ -209,7 +222,7 @@ export default {
       if (!w || !w.current) {
         box.innerHTML = `<div class="date-pill">Azi (${dateStr})</div><button class="dots" data-go>•••</button>
           <div class="empty-state">${icon('cloud')}Prognoza nu este disponibilă încă.<br/><span class="tiny">${esc(s.home?.weather_error || 'Se descarcă la prima conexiune la internet.')}</span></div>`;
-        box.querySelector('[data-go]').onclick = () => navigate('#/vreme');
+        box.querySelector('[data-go]').onclick = () => go('#/vreme');
         return;
       }
       const c = w.current;
@@ -235,7 +248,7 @@ export default {
             <div class="t">${fmt0(d.max_c)}°<small> / ${fmt0(d.min_c)}°</small></div></div>`).join('')}
           <button class="more" data-go style="width:100%">${icon('chevronDown')}</button>
         </div>`;
-      box.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => navigate('#/vreme'); });
+      box.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => go('#/vreme'); });
     }
 
     function renderSun(s) {
@@ -262,7 +275,7 @@ export default {
         </svg>
         <button class="dots">•••</button>
         <div class="times"><span>Răsărit <b>${hm(d0?.sunrise)}</b></span><span>Apus <b>${hm(d0?.sunset)}</b></span></div>`;
-      box.querySelector('.dots').onclick = () => navigate('#/vreme');
+      box.querySelector('.dots').onclick = () => go('#/vreme');
     }
 
     function renderStats(s) {
@@ -284,6 +297,14 @@ export default {
       const todos = n?.upcoming || [];
       const total = (n?.open_todos || 0) + (n?.done_todos || 0);
       const pct = total ? ((n.done_todos || 0) / total) * 100 : 0;
+      if (!can('user')) {
+        box.innerHTML = `<div class="locked-card"><div class="lk">${icon('lock')}</div>
+          <div class="grow"><div class="tt">Mod dashboard</div><div class="ts">Apropie cartela pentru notițe, sarcini și setări</div></div>
+          <div class="ctrl"><button class="play" data-a="unlock">${icon('fingerprint')}</button></div></div>
+          <div class="meta"><span>${n?.open_todos || 0} sarcini deschise</span><span>Lumini și temperatură disponibile</span></div>`;
+        box.querySelector('[data-a="unlock"]').onclick = () => openUnlock('user');
+        return;
+      }
       if (!todos.length) {
         box.innerHTML = `<div class="top"><div class="thumb">${icon('list')}</div>
           <div class="grow"><div class="tt">Nicio sarcină deschisă</div><div class="ts">Adaugă notițe și lucruri de făcut</div></div>
@@ -306,7 +327,7 @@ export default {
       }
       box.querySelectorAll('[data-a]').forEach((b) => b.addEventListener('click', async () => {
         const a = b.dataset.a;
-        if (a === 'add') return navigate('#/notite');
+        if (a === 'add') return go('#/notite');
         if (a === 'prev') { taskIndex -= 1; return renderTask(state); }
         if (a === 'next') { taskIndex += 1; return renderTask(state); }
         if (a === 'done') {
@@ -319,10 +340,7 @@ export default {
     // ------------------------------------------------------------ termostat
     const saveTarget = debounce(async (v) => {
       try {
-        await homeSettings.save((st) => {
-          if (state?.home?.thermostat?.period === 'eco') st.thermostat.eco_target_c = v;
-          else st.thermostat.target_c = v;
-        });
+        await api.put('/api/home/thermostat', { target_c: v });
       } catch (e) { toast(e.message, 'error'); }
     }, 600);
 
@@ -350,7 +368,7 @@ export default {
       const cur = state?.home?.thermostat?.mode;
       const want = b.dataset.mode;
       const next = cur === want ? 'off' : cur === 'auto' ? (want === 'heat' ? 'cool' : 'heat') : want;
-      await guard(homeSettings.save((st) => { st.thermostat.mode = next; }));
+      await guard(api.put('/api/home/thermostat', { mode: next }));
     });
 
     const DEMAND = { heat: ['flame', 'Încălzire'], cool: ['snow', 'Răcire'], idle: ['pause', 'În așteptare'], off: ['power', 'Oprit'] };
@@ -366,7 +384,7 @@ export default {
         <button class="time">${icon('clock')}${esc(sc.start)}</button>
         <span class="to">${sc.enabled ? 'Eco până la' : 'Program oprit'}</span>
         <button class="time">${icon('clock')}${esc(sc.end)}</button>`;
-      $('#d-sched', root).querySelectorAll('button').forEach((b) => { b.onclick = () => navigate('#/climat'); });
+      $('#d-sched', root).querySelectorAll('button').forEach((b) => { b.onclick = () => go('#/climat'); });
 
       if (!dialDragging) {
         dialTarget = t.target_c;
@@ -385,9 +403,13 @@ export default {
     }
 
     // ------------------------------------------------------------ dispozitive
+    // [id dispozitiv] -> nivelul minim pentru comandă
+    const DEVICE_LEVEL = { lights: 'guest', thermo: 'guest', alarm: 'guest', panel: 'guest' };
+
     function deviceTile(id, color, ic, name, sub, on) {
-      return `<button class="device ${color} ${on ? 'on' : ''} ${busy.has(id) ? 'busy' : ''}" data-dev="${id}">
-        <div class="top"><span>${on ? 'PORNIT' : 'OPRIT'}</span>${switchHtml(on)}</div>
+      const locked = !can(DEVICE_LEVEL[id]);
+      return `<button class="device ${color} ${on && !locked ? 'on' : ''} ${locked ? 'locked' : ''} ${busy.has(id) ? 'busy' : ''}" data-dev="${id}">
+        <div class="top"><span>${locked ? 'ADMIN' : on ? 'PORNIT' : 'OPRIT'}</span>${locked ? `<span style="width:13px;height:13px">${icon('lock')}</span>` : switchHtml(on)}</div>
         <div class="ic">${icon(ic)}</div>
         <div><div class="n">${esc(name)}</div><div class="s">${esc(sub)}</div></div>
       </button>`;
@@ -397,13 +419,14 @@ export default {
       const relayOn = !!s.relay?.active;
       const t = s.home?.thermostat;
       const thermoOn = t && t.mode !== 'off';
-      const out = s.outbox || {};
+      const alarmOn = !!s.alarm?.active;
+      const acc = currentAccess();
       const DEM = { heat: 'Încălzire activă', cool: 'Răcire activă', idle: 'În așteptare', off: 'Oprit' };
       $('#d-devices', root).innerHTML = [
-        deviceTile('relay', 'orange', relayOn ? 'unlock' : 'lock', 'Încuietoare', relayOn ? `Deblocat · ${s.relay?.source || ''}` : 'Încuiat', relayOn),
+        deviceTile('lights', 'orange', 'sun', 'Lumini', relayOn ? 'Aprinse · releu D6' : 'Stinse · releu D6', relayOn),
         deviceTile('thermo', 'blue', 'thermo', 'Termostat', thermoOn ? DEM[t.demand] : 'Oprit', thermoOn),
-        deviceTile('telegram', 'purple', 'send', 'Notificări', out.telegram_enabled ? `Telegram · ${out.pending_count ?? 0} în coadă` : 'Telegram oprit', !!out.telegram_enabled),
-        deviceTile('demo', 'green', 'sparkle', 'Mod demo', s.demo_mode ? 'Praguri reduse' : 'Praguri producție', !!s.demo_mode),
+        deviceTile('alarm', 'purple', alarmOn ? 'alert' : 'shield', 'Alarmă', alarmOn ? (can('user') ? 'Activă · atinge pt. confirmare' : 'Activă · vezi alertele') : 'Totul în regulă', alarmOn),
+        deviceTile('panel', 'green', acc.session || acc.setup_mode ? 'unlock' : 'lock', 'Panou', acc.setup_mode ? 'Mod configurare' : acc.session ? `${acc.level === 'admin' ? 'Admin' : 'Utilizator'} · atinge pt. blocare` : 'Dashboard · apropie cartela', !!acc.session || acc.setup_mode),
       ].join('');
     }
 
@@ -412,19 +435,24 @@ export default {
       if (!tile || !state) return;
       const id = tile.dataset.dev;
       if (busy.has(id)) return;
+      if (!can(DEVICE_LEVEL[id])) { openUnlock(DEVICE_LEVEL[id]); return; }
       busy.add(id);
       renderDevices(state);
       try {
-        if (id === 'relay') {
+        if (id === 'lights') {
           const on = !!state.relay?.active;
-          await guard(api.post('/api/relay', { action: on ? 'LOCK' : 'HOLD_OPEN' }), on ? 'Încuietoare închisă' : 'Încuietoare deschisă');
+          await guard(api.post('/api/home/lights', { on: !on }), on ? 'Lumini stinse' : 'Lumini aprinse');
         } else if (id === 'thermo') {
           const on = state.home?.thermostat?.mode !== 'off';
-          await guard(homeSettings.save((st) => { st.thermostat.mode = on ? 'off' : 'heat'; }), on ? 'Termostat oprit' : 'Termostat pornit (încălzire)');
-        } else if (id === 'telegram') {
-          await guard(api.post('/api/policy', { telegram_enabled: !state.outbox?.telegram_enabled }));
-        } else if (id === 'demo') {
-          await guard(api.post('/api/demo_mode', { demo_mode: !state.demo_mode }));
+          await guard(api.put('/api/home/thermostat', { mode: on ? 'off' : 'heat' }), on ? 'Termostat oprit' : 'Termostat pornit (încălzire)');
+        } else if (id === 'alarm') {
+          if (state.alarm?.active && can('user')) await guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
+          else navigate('#/alerte');
+        } else if (id === 'panel') {
+          const acc = currentAccess();
+          if (acc.session) await lockNow();
+          else if (acc.setup_mode) navigate('#/cartele');
+          else openUnlock('user');
         }
       } catch { /* toast afișat deja */ } finally {
         busy.delete(id);
@@ -435,6 +463,9 @@ export default {
     return {
       update(s) {
         state = s;
+        const nowUser = can('user');
+        if (lastCanUser !== null && nowUser !== lastCanUser) refreshCam();
+        lastCanUser = nowUser;
         const room = s.home?.room_name || 'camera';
         $('#d-room', root).innerHTML = `Controlează ${esc(room.toLowerCase())} <b>dintr-o atingere</b>`;
         renderMeters(s);

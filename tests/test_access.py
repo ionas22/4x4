@@ -77,13 +77,13 @@ async def test_control_routes_allowed_from_loopback(
     path: str,
     payload: dict[str, Any] | None,
 ) -> None:
-    """Rutele de control și GET / trebuie să întoarcă 200 de pe 127.0.0.1."""
+    """Rutele de control sunt permise de pe 127.0.0.1; GET / duce la /app/."""
     async with make_client("127.0.0.1", 1234) as client:
         if method == "GET":
             resp = await client.get(path)
-            assert resp.status_code == 200
-            assert '<title>EdgeGuard Kiosk 7"</title>' in resp.text
-            assert "/src/main.tsx" not in resp.text
+            # Kiosk-ul vechi a fost scos: GET / redirecționează către panoul /app/
+            assert resp.status_code == 307
+            assert resp.headers["location"] == "/app/"
         else:
             resp = await client.post(path, json=payload)
             assert resp.status_code == 200

@@ -165,3 +165,34 @@ class NoteUpdateIn(BaseModel):
     due_at: str | None = Field(default=None, max_length=40)
     clear_due: bool = False
     done: bool | None = None
+
+
+# =============================================================================
+# Acces panou & comenzi de bază disponibile în modul dashboard
+# =============================================================================
+
+
+class LightsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    on: bool
+
+
+class ThermostatQuickIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["off", "heat", "cool", "auto"] | None = None
+    target_c: float | None = Field(default=None, ge=5.0, le=35.0)
+
+
+class PinIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pin: str = Field(..., pattern=r"^\d{4,8}$")
+
+
+class CodeSetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_code: str = Field(..., pattern=r"^\d{4,8}$")
+    current_code: str | None = Field(default=None, pattern=r"^\d{4,8}$")

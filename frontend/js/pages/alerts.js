@@ -1,5 +1,6 @@
 // Alerte & notificări: stare alarmă, istoric evenimente filtrabil, confirmare.
 import { api } from '../api.js';
+import { can } from '../access.js';
 import { icon } from '../icons.js';
 import { $, esc, fmtDate, fmtTime, guard, relTime, ruleLabel, segHtml } from '../ui.js';
 
@@ -75,6 +76,8 @@ export default {
 
     return {
       update(s) {
+        // În modul dashboard alertele se pot doar vizualiza.
+        $('#a-ack', root).classList.toggle('hidden', !can('user'));
         const a = s.alarm || {};
         const lvl = a.active ? a.level : 'ok';
         $('#a-alarm', root).innerHTML = `<div class="orb ${lvl}">${icon(lvl === 'ok' ? 'shield' : 'alert')}</div>

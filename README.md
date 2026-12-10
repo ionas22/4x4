@@ -27,7 +27,7 @@ flowchart LR
         STATE[("runtime_state.json\n(salvare atomică)")]
         VISION["vision.py (:8001)\nPi Camera v2 CSI · Frame Differencing\nPOST /snapshot (200 JPG)"]
         BRIDGE["serial_bridge.py\n(Plan B USB 115200 baud)"]
-        KIOSK["Chromium Kiosk 7&quot; (800×480)\nkiosk/index.html · WS /ws"]
+        KIOSK["Chromium Kiosk 7&quot; (800×480)\n/app/ · WS /ws"]
         OUTBOX["Worker alert_outbox\n(backoff exponențial + Active Net Probe)"]
     end
 
@@ -61,7 +61,7 @@ flowchart LR
 | [`hub.py`](hub.py) & [`edgeguard/`](edgeguard/api.py) | Backend FastAPI (`:8000`) modularizat în pachetul `edgeguard/` ([`config.py`](edgeguard/config.py), [`models.py`](edgeguard/models.py), [`store.py`](edgeguard/store.py), [`rules.py`](edgeguard/rules.py), [`workers.py`](edgeguard/workers.py), [`api.py`](edgeguard/api.py)) cu `hub.py` ca shim compatibil pentru `uvicorn hub:app`: middleware strict IP + `X-API-Key`, motor de reguli, CareLedger RFID, Watchdog cu stare `stale`, SQLite WAL cu fallback SD, persistență `runtime_state.json`, Active Net Probe și worker Telegram `alert_outbox` cu backoff exponențial. |
 | [`vision.py`](vision.py) | Proces separat (`edge-vision.service`): captură CSI 640×360 @ 3–5 FPS prin `picamera2`, detecție mișcare ROI în RAM (frame differencing + debounce), raportare non-blocantă către `POST /api/vision` și micro-server loopback `127.0.0.1:8001/snapshot` (rotație strictă 200 JPG). |
 | [`frontend/`](frontend/index.html) & [`edgeguard/home.py`](edgeguard/home.py) | Panoul Smart Home multi-pagină (`/app/`): termostat, confort, vreme Open-Meteo, alerte, notițe/sarcini cu mementouri, istoric senzori. |
-| [`kiosk/index.html`](kiosk/index.html) | Interfața touch 7" (800×480, zero CDN, zero scroll vertical) servită de `hub.py` pe `GET /` (exclusiv `127.0.0.1`). |
+| [`frontend/`](frontend/) | Panoul touch 7" multi-pagină servit de `hub.py` la `/app/` (exclusiv `127.0.0.1`); `GET /` redirecționează aici. |
 | [`profiles.json`](profiles.json) | Configurația versionată pentru profilurile `senior`, `child`, `caregiver`, maparea cardurilor RFID, politica de notificări/outbox și multiplicatorul Demo Mode. |
 | [`node_mega/node_mega.ino`](node_mega/node_mega.ino) | Firmware Arduino Mega 2560 + OSOYOO MEGA-IoT Shield (fără `String`, WiFiEsp DHCP, ISR PIR, MQ-2 warm-up 90s, RC522 1 MHz SPI, DHT11 safe, releu D6 și comutator `USE_SERIAL_FALLBACK`). |
 | [`serial_bridge.py`](serial_bridge.py) | Plan B USB Serial Bridge (`/dev/ttyACM0`, 115200 baud, reconectare automată USB) între Mega și `http://127.0.0.1:8000/api/telemetry`, trimițând înapoi `RELAY:1`/`RELAY:0`. |
@@ -70,7 +70,7 @@ flowchart LR
 | [`contracts/api_contract.json`](contracts/api_contract.json) | Contract JSON Schema (Draft 2020-12) pentru `/api/telemetry`, `/api/vision` și WebSocket `/ws`. |
 | [`contracts/mega_pinout.json`](contracts/mega_pinout.json) | Harta verificată de pini Arduino Mega 2560 + OSOYOO MEGA-IoT Shield (zero conflicte de magistrală). |
 | [`infra/rpi4/install_phase0.sh`](infra/rpi4/install_phase0.sh) | Instalator complet idempotent pe RPi 4: validează `AP_PASS`, apelează deploy-ul aplicației, configurează AP izolat, systemd și autostart kiosk Wayland (`labwc` + fallback `wayfire.ini`). |
-| [`infra/rpi4/deploy_app.sh`](infra/rpi4/deploy_app.sh) | Script de deploy idempotent: instalează pachetele apt necesare, creează `/opt/edge_guard/venv --system-site-packages`, instalează `requirements*.txt` și copiază aplicația, `verify_demo.sh`, `sim_node.py` + `kiosk/`. |
+| [`infra/rpi4/deploy_app.sh`](infra/rpi4/deploy_app.sh) | Script de deploy idempotent: instalează pachetele apt necesare, creează `/opt/edge_guard/venv --system-site-packages`, instalează `requirements*.txt` și copiază aplicația, `verify_demo.sh`, `sim_node.py` + `frontend/`. |
 | [`infra/rpi4/setup_ap_nmcli.sh`](infra/rpi4/setup_ap_nmcli.sh) & [`infra/rpi4/99-isolate-wlan0`](infra/rpi4/99-isolate-wlan0) | Configurare Access Point WPA2-AES (`192.168.4.1/24`, fără parolă implicită) și dispatcher NetworkManager pentru `ip_forward=0` + `nftables FORWARD DROP` pe `wlan0`. |
 | [`infra/rpi4/start_kiosk.sh`](infra/rpi4/start_kiosk.sh) & [`infra/rpi4/fstab_ssd.example`](infra/rpi4/fstab_ssd.example) | Wrapper Chromium `--kiosk` nativ pe Wayland cu așteptare `/health`, curățare `Singleton*` și configurare audio PipeWire (`wpctl`), plus exemplu opțional `/etc/fstab` pentru Micro SSD (`/mnt/ssd`). |
 | [`infra/rpi4/systemd/edge-core.service`](infra/rpi4/systemd/edge-core.service), [`edge-vision.service`](infra/rpi4/systemd/edge-vision.service), [`edge-serial-bridge.service`](infra/rpi4/systemd/edge-serial-bridge.service), [`wlan0-powersave.service`](infra/rpi4/systemd/wlan0-powersave.service) | Unități systemd least-privilege (`hub.py` cu `EDGE_HOST`/`EDGE_PORT`, `vision.py`, Plan B USB `serial_bridge.py` dezactivat implicit și `wlan0-powersave.service`). |

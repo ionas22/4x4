@@ -43,9 +43,6 @@ def load_env_file() -> None:
 load_env_file()
 
 PROFILES_PATH = Path(os.environ.get("EDGE_PROFILES_PATH", str(BASE_DIR / "profiles.json")))
-KIOSK_DEFAULT_HTML_PATH = BASE_DIR / "kiosk" / "index.html"
-FORBIDDEN_ROOT_INDEX_HTML = (BASE_DIR / "index.html").resolve()
-INDEX_HTML_PATH = Path(os.environ.get("EDGE_INDEX_HTML", str(KIOSK_DEFAULT_HTML_PATH)))
 
 SSD_MOUNT_POINT = Path(os.environ.get("EDGE_SSD_MOUNT", "/mnt/ssd"))
 SSD_DB_PATH = SSD_MOUNT_POINT / "events.db"
@@ -93,7 +90,10 @@ CONTROL_EXACT_PATHS = frozenset(
 )
 
 # Prefixe accesibile exclusiv din localhost (panoul Smart Home și resursele lui statice)
-CONTROL_PREFIX_PATHS: tuple[str, ...] = ("/api/home/", "/api/notes", "/app")
+CONTROL_PREFIX_PATHS: tuple[str, ...] = ("/api/home/", "/api/notes", "/api/access", "/app")
+
+# Profil unic de reguli (panoul nu mai expune Senior/Copil/Îngrijitor). Gol = profilul rămâne cel salvat.
+FIXED_PROFILE = os.environ.get("EDGE_FIXED_PROFILE", "senior").strip()
 
 # Frontend-ul multi-pagină al panoului Smart Home (servit la /app/)
 FRONTEND_DIR = Path(os.environ.get("EDGE_FRONTEND_DIR", str(BASE_DIR / "frontend")))
