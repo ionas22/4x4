@@ -90,7 +90,14 @@ CONTROL_EXACT_PATHS = frozenset(
 )
 
 # Prefixe accesibile exclusiv din localhost (panoul Smart Home și resursele lui statice)
-CONTROL_PREFIX_PATHS: tuple[str, ...] = ("/api/home/", "/api/notes", "/api/access", "/app")
+CONTROL_PREFIX_PATHS: tuple[str, ...] = (
+    "/api/home/",
+    "/api/notes",
+    "/api/access",
+    "/api/persons",
+    "/api/meds",
+    "/app",
+)
 
 # Profil unic de reguli (panoul nu mai expune Senior/Copil/Îngrijitor). Gol = profilul rămâne cel salvat.
 FIXED_PROFILE = os.environ.get("EDGE_FIXED_PROFILE", "senior").strip()

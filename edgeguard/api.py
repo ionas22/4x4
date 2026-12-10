@@ -30,8 +30,11 @@ from edgeguard.models import (
     DemoModeUpdateIn,
     HomeSettingsIn,
     LightsIn,
+    MedicationIn,
     NoteCreateIn,
     NoteUpdateIn,
+    PersonCreateIn,
+    PersonUpdateIn,
     PinIn,
     PolicyUpdateIn,
     ProfileUpdateIn,
@@ -44,7 +47,7 @@ from edgeguard.models import (
     VisionIn,
     VisionOut,
 )
-from edgeguard.access import LEVEL_LABELS, PanelAccess, has_level, required_level
+from edgeguard.access import LEVEL_LABELS, PERSON_ROLES, PanelAccess, has_level, required_level
 from edgeguard.home import HomeController, normalize_iso_utc
 from edgeguard.rules import EdgeGuardHub
 from edgeguard.store import SQLiteStore
@@ -67,6 +70,7 @@ async def lifespan(_app: FastAPI):
     await store.initialize()
     await access.refresh_cards()
     await access.load_code()
+    await access.refresh_persons()
     if FIXED_PROFILE and FIXED_PROFILE in hub.profiles_doc.get("profiles", {}) and hub.active_profile != FIXED_PROFILE:
         logger.info("Profil fixat la '%s' (era '%s').", FIXED_PROFILE, hub.active_profile)
         hub.active_profile = FIXED_PROFILE  # type: ignore[assignment]
@@ -130,7 +134,9 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
                 },
             )
         # Configurarea cartelelor cere, în plus, codul de admin introdus recent.
-        if path.startswith("/api/rfid/") and not access.rfid_config_open():
+        if (
+            path.startswith("/api/rfid/") or (path.startswith("/api/persons") and request.method != "GET")
+        ) and not access.rfid_config_open():
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Configurarea cartelelor necesită codul de admin.", "code_required": True},
@@ -526,16 +532,25 @@ async def post_access_logout() -> dict[str, Any]:
 
 @app.post("/api/access/pin")
 async def post_access_pin(body: PinIn) -> Any:
-    result = access.check_pin(body.pin)
+    result, person = await access.check_pin(body.pin)
     if result == "disabled":
-        raise HTTPException(status_code=404, detail="Codul de admin nu este setat încă.")
+        raise HTTPException(status_code=404, detail="Nu există încă niciun cod de admin sau PIN personal.")
     if result == "locked":
         raise HTTPException(status_code=429, detail="Prea multe încercări greșite. Încearcă din nou peste un minut.")
     if result == "bad":
         raise HTTPException(status_code=401, detail="PIN incorect.")
-    await store.insert_event(
-        rule="panel_login", severity="info", message="Panou deblocat cu PIN de administrator.", acknowledged=True
-    )
+    if person is not None:
+        await store.insert_event(
+            rule="panel_login",
+            severity="info",
+            message=f"Panou deblocat cu PIN personal: {person['name']} (Utilizator)",
+            acknowledged=True,
+            details={"person_id": person["id"], "role": person["role"], "level": "user"},
+        )
+    else:
+        await store.insert_event(
+            rule="panel_login", severity="info", message="Panou deblocat cu PIN de administrator.", acknowledged=True
+        )
     await hub.broadcast_state()
     return access.snapshot()
 
@@ -605,3 +620,132 @@ async def post_access_code_close() -> dict[str, Any]:
     access.rfid_config_until_mono = None
     await hub.broadcast_state()
     return access.snapshot()
+
+
+
+# =============================================================================
+# Persoane fără cartelă: intră doar cu PIN personal și primesc nivel utilizator.
+# Gestionarea cere nivel admin + codul de admin introdus recent (ca la cartele).
+# =============================================================================
+
+
+@app.get("/api/persons")
+async def get_persons() -> dict[str, Any]:
+    return {"persons": await store.list_persons(), "roles": PERSON_ROLES}
+
+
+@app.post("/api/persons")
+async def post_person(body: PersonCreateIn) -> dict[str, Any]:
+    if await access.pin_conflicts(body.pin):
+        raise HTTPException(status_code=409, detail="PIN-ul este deja folosit. Alege alt PIN.")
+    person = await store.create_person(name=body.name.strip(), role=body.role, **_person_secret(body.pin))
+    await access.refresh_persons()
+    await store.insert_event(
+        rule="person_added", severity="info", message=f"Persoană adăugată (acces cu PIN): {person['name']}", acknowledged=True
+    )
+    await hub.broadcast_state()
+    return person
+
+
+def _person_secret(pin: str) -> dict[str, Any]:
+    h = access.hash_person_pin(pin)
+    return {"salt": h["pin_salt"], "pin_hash": h["pin_hash"], "iterations": h["pin_iterations"]}
+
+
+@app.patch("/api/persons/{person_id}")
+async def patch_person(person_id: int, body: PersonUpdateIn) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if body.name is not None:
+        fields["name"] = body.name.strip()
+    if body.role is not None:
+        fields["role"] = body.role
+    if body.pin is not None:
+        if await access.pin_conflicts(body.pin, exclude_id=person_id):
+            raise HTTPException(status_code=409, detail="PIN-ul este deja folosit. Alege alt PIN.")
+        fields.update(access.hash_person_pin(body.pin))
+    if not fields:
+        raise HTTPException(status_code=422, detail="Nimic de modificat.")
+    if not await store.update_person(person_id, fields):
+        raise HTTPException(status_code=404, detail="Persoana nu există.")
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+@app.delete("/api/persons/{person_id}")
+async def delete_person(person_id: int) -> dict[str, Any]:
+    if not await store.delete_person(person_id):
+        raise HTTPException(status_code=404, detail="Persoana nu există.")
+    await access.refresh_persons()
+    sess = access.session or {}
+    if sess.get("person_id") == person_id:
+        access.logout()
+    await store.insert_event(
+        rule="person_removed", severity="info", message="Persoană ștearsă (PIN revocat).", acknowledged=True
+    )
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+# =============================================================================
+# Medicamente: ecranul senior (citire liberă), gestionare (admin), confirmare manuală (admin)
+# =============================================================================
+
+
+@app.get("/api/meds")
+async def get_meds() -> dict[str, Any]:
+    return {"medications": await store.list_medications(), "today": await home.meds.today_view()}
+
+
+@app.get("/api/meds/history")
+async def get_meds_history(days: int = Query(14, ge=1, le=90)) -> dict[str, Any]:
+    return await home.meds.history(days)
+
+
+@app.post("/api/meds/manage")
+async def post_med(body: MedicationIn) -> dict[str, Any]:
+    med = await store.create_medication(body.name.strip(), body.dose.strip(), body.notes.strip(), body.times)
+    await hub.broadcast_state()
+    return med
+
+
+@app.put("/api/meds/manage/{med_id}")
+async def put_med(med_id: int, body: MedicationIn) -> dict[str, Any]:
+    med = await store.get_medication(med_id)
+    if med is None or med["archived"]:
+        raise HTTPException(status_code=404, detail="Medicamentul nu există.")
+    updated = await store.update_medication(
+        med_id, {"name": body.name.strip(), "dose": body.dose.strip(), "notes": body.notes.strip(), "times": body.times}
+    )
+    await hub.broadcast_state()
+    return updated or {}
+
+
+@app.delete("/api/meds/manage/{med_id}")
+async def delete_med(med_id: int) -> dict[str, Any]:
+    """Arhivează medicamentul: dispare din program, dar istoricul aderenței rămâne."""
+    med = await store.get_medication(med_id)
+    if med is None or med["archived"]:
+        raise HTTPException(status_code=404, detail="Medicamentul nu există.")
+    await store.update_medication(med_id, {"archived": True})
+    await home.meds.tick()
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/meds/doses/{dose_id}/confirm")
+async def post_confirm_dose(dose_id: int) -> dict[str, Any]:
+    who = (access.session or {}).get("label") or "panou"
+    dose = await home.meds.confirm_dose(dose_id, by=str(who))
+    if dose is None:
+        raise HTTPException(status_code=404, detail="Doza nu există.")
+    await hub.broadcast_state()
+    return dose
+
+
+@app.post("/api/meds/confirm-now")
+async def post_confirm_now() -> dict[str, Any]:
+    """Confirmă din panou toate dozele scadente acum (alternativă la cartelă, nivel admin)."""
+    who = (access.session or {}).get("label") or "panou"
+    doses = await home.meds.confirm_doses(await home.meds.confirmable_doses(), by=str(who), via="panel", details={})
+    await hub.broadcast_state()
+    return {"ok": True, "confirmed": len(doses)}

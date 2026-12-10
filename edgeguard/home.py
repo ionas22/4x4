@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from edgeguard.config import logger, utc_now_iso
+from edgeguard.meds import MedicationService
 from edgeguard.models import HomeSettingsIn
 from edgeguard.store import SQLiteStore
 
@@ -194,6 +195,7 @@ class HomeController:
         self.comfort_last_fired: dict[str, float] = {}
         self.comfort_active: list[str] = []
         self._pir_seen_since_sample = False
+        self.meds = MedicationService(self, store)
 
     # ------------------------------------------------------------------ setări
     async def load(self) -> None:
@@ -461,6 +463,7 @@ class HomeController:
             "comfort": {**self.settings.comfort.model_dump(), "active": list(self.comfort_active)},
             "weather": weather_compact,
             "weather_error": self.weather_error,
+            "meds": await self.meds.today_view(),
             "notes": {
                 "open_todos": len(open_todos),
                 "overdue": len(overdue),
@@ -483,6 +486,7 @@ class HomeController:
                 self.evaluate_thermostat()
                 fired = await self.check_comfort()
                 fired += await self.fire_due_reminders()
+                fired += await self.meds.tick()
 
                 now_wall = time.time()
                 if now_wall - last_sample >= HISTORY_SAMPLE_SEC:

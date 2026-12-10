@@ -6,6 +6,9 @@ import { $, confirmModal, esc, guard, openModal, segHtml, toast } from '../ui.js
 // Rolurile interne ale hub-ului -> nivelul din panou
 const CARD_ROLES = [['senior', 'Utilizator'], ['caregiver', 'Administrator']];
 const ROLE_LEVEL = { senior: 'user', caregiver: 'admin', parent: 'admin' };
+// Persoane fără cartelă: intră doar cu PIN personal, mereu ca Utilizator
+const PERSON_ROLES = [['child', 'Copil'], ['senior', 'Senior'], ['adult', 'Adult']];
+const PERSON_ROLE_NAMES = Object.fromEntries(PERSON_ROLES);
 
 function padHtml() {
   return `<div class="pin-box" style="border:0;padding-top:4px">
@@ -41,7 +44,7 @@ export default {
     root.innerHTML = `
       <div class="page-head">
         <button class="icon-btn" id="c-back" title="Înapoi la Setări">${icon('chevronLeft')}</button>
-        <div><h1>Configurare <em>cartele RFID</em></h1><div class="sub">Zonă protejată de codul de administrator</div></div>
+        <div><h1>Configurare <em>cartele RFID</em></h1><div class="sub">Cartele și persoane cu PIN · zonă protejată de codul de administrator</div></div>
         <div class="grow"></div>
         <div class="actions" id="c-actions"></div>
       </div>
@@ -51,6 +54,30 @@ export default {
     let state = null;
     let view = null;
     let gateFor = null;
+    let persons = null;
+    let personsFor = null;
+
+    async function loadPersons() {
+      try {
+        persons = (await api.get('/api/persons')).persons;
+      } catch { persons = persons || []; }
+      if (view === 'cards') renderCards();
+    }
+
+    function personsHtml() {
+      const list = persons || [];
+      return `<div class="card">
+        <div class="card-head"><h2>Persoane cu PIN</h2><button class="btn sm primary" data-a="person-add">${icon('plus')}Adaugă</button></div>
+        <div class="tiny muted" style="margin:-4px 0 10px;line-height:1.5">Pentru cine nu are cartelă (ex. copiii): intră cu un PIN personal și primește nivel <b style="color:#8fd6ff">Utilizator</b>. Mai puțin sigur decât cartela — oricine vede PIN-ul tastat poate intra.</div>
+        ${persons === null ? '<div class="empty-state">Se încarcă…</div>' : list.length ? list.map((p) => `
+          <div class="card-row"><span style="width:18px;height:18px;color:var(--muted)">${icon('user')}</span>
+            <div class="grow"><div class="small strong ellipsis">${esc(p.name)}</div><div class="tiny muted">${esc(PERSON_ROLE_NAMES[p.role] || p.role)} · doar PIN</div></div>
+            <span class="role-pill user">Utilizator</span>
+            <button class="icon-btn" data-pin-edit="${p.id}" data-label="${esc(p.name)}" title="Schimbă PIN-ul">${icon('edit')}</button>
+            <button class="icon-btn" data-pdel="${p.id}" data-label="${esc(p.name)}" title="Șterge">${icon('trash')}</button></div>`).join('')
+          : `<div class="empty-state">${icon('users')}Nicio persoană fără cartelă.</div>`}
+      </div>`;
+    }
 
     // ----------------------------------------------- poarta: setare / introducere cod
     function renderGate(acc) {
@@ -107,11 +134,12 @@ export default {
           }).join('') : `<div class="empty-state">${icon('fingerprint')}Nicio cartelă înrolată încă.</div>`}
         </div>
         <div class="stack">
+          ${personsHtml()}
           ${acc.setup_mode ? `<div class="notice warn">${icon('alert')}<div>Nu există încă nicio cartelă de <b>administrator</b>, deci panoul este deschis complet. După înrolarea primei cartele de admin, panoul pornește în <b>modul dashboard</b> și se deblochează doar cu cartela sau codul.</div></div>` : ''}
           <div class="card">
             <div class="card-head"><h2>Moduri de acces</h2></div>
             <div class="setting-row"><div class="label"><div class="t">Dashboard (fără cartelă)</div><div class="d">Lumini, temperatură și vizualizarea alertelor</div></div></div>
-            <div class="setting-row"><div class="label"><div class="t"><span class="role-pill user">Utilizator</span></div><div class="d">+ Climat, Vreme, Notițe, camera live, confirmarea alertelor</div></div></div>
+            <div class="setting-row"><div class="label"><div class="t"><span class="role-pill user">Utilizator</span></div><div class="d">Cartelă de utilizator sau PIN personal: + Climat, Vreme, Notițe, camera live, confirmarea alertelor</div></div></div>
             <div class="setting-row"><div class="label"><div class="t"><span class="role-pill admin">Administrator</span></div><div class="d">Acces complet: setări, calibrare și (cu cod) cartele</div></div></div>
             <div class="setting-row"><div class="label"><div class="t">Blocare automată</div><div class="d">După ${Math.round((acc.idle_timeout_sec || 300) / 60)} min fără activitate</div></div></div>
           </div>
@@ -164,6 +192,62 @@ export default {
       });
     }
 
+    /** Cere un PIN de două ori (introducere + confirmare); onDone(pin) la final. */
+    function pinTwice(m, titleSel, titles, onDone) {
+      let first = null;
+      const pad = bindPad(m, '4–8 cifre', async (code) => {
+        if (first === null) { first = code; $(titleSel, m).textContent = titles[1]; pad.reset(); return; }
+        if (code !== first) { first = null; $(titleSel, m).textContent = titles[0]; toast('PIN-urile nu coincid. Reîncearcă.', 'error'); return; }
+        const ok = await onDone(code);
+        if (!ok) { first = null; $(titleSel, m).textContent = titles[0]; }
+      });
+    }
+
+    function addPersonModal() {
+      let role = 'child';
+      openModal(`
+        <h3>Adaugă persoană (doar PIN)</h3>
+        <div class="field"><label>Nume</label><input class="input" id="pp-name" maxlength="40" placeholder="ex. Andrei" /></div>
+        <div class="field"><label>Tip</label>${segHtml('prole', PERSON_ROLES, role, 'full')}</div>
+        <div class="field-label" id="pp-title" style="text-align:center;margin-top:4px">Alege un PIN (4–8 cifre)</div>
+        ${padHtml()}
+        <div class="foot"><button class="btn ghost" data-a="cancel">Anulează</button></div>`, (m, close) => {
+        m.addEventListener('click', (e) => {
+          const seg = e.target.closest('[data-seg="prole"] button');
+          if (seg) {
+            role = seg.dataset.v;
+            seg.parentElement.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === seg));
+          }
+          if (e.target.closest('[data-a="cancel"]')) close();
+        });
+        pinTwice(m, '#pp-title', ['Alege un PIN (4–8 cifre)', 'Confirmă PIN-ul'], async (pin) => {
+          const name = $('#pp-name', m).value.trim();
+          if (!name) { toast('Scrie numele persoanei.', 'error'); return false; }
+          try {
+            await api.post('/api/persons', { name, role, pin });
+            close();
+            toast(`${name} poate intra acum cu PIN-ul`, 'ok');
+            loadPersons();
+            return true;
+          } catch (err) { toast(err.message, 'error'); if (err.status === 403) { close(); refresh(); } return false; }
+        });
+      });
+    }
+
+    function changePersonPinModal(id, name) {
+      openModal(`<h3 id="pc-title">PIN nou pentru ${esc(name)}</h3>${padHtml()}<div class="foot"><button class="btn ghost" data-a="cancel">Anulează</button></div>`, (m, close) => {
+        m.querySelector('[data-a="cancel"]').onclick = close;
+        pinTwice(m, '#pc-title', [`PIN nou pentru ${name}`, 'Confirmă PIN-ul nou'], async (pin) => {
+          try {
+            await api.patch(`/api/persons/${id}`, { pin });
+            close();
+            toast(`PIN schimbat pentru ${name}`, 'ok');
+            return true;
+          } catch (err) { toast(err.message, 'error'); return false; }
+        });
+      });
+    }
+
     function changeCodeModal() {
       let step = 0;
       let current = null;
@@ -198,7 +282,18 @@ export default {
         }
         return;
       }
+      const pdel = e.target.closest('[data-pdel]');
+      if (pdel) {
+        if (await confirmModal('Ștergi persoana?', `„${pdel.dataset.label}” nu va mai putea intra cu PIN-ul.`, 'Șterge', true)) {
+          await guard(api.del(`/api/persons/${pdel.dataset.pdel}`), 'Persoană ștearsă').catch(() => refresh());
+          loadPersons();
+        }
+        return;
+      }
+      const pedit = e.target.closest('[data-pin-edit]');
+      if (pedit) { changePersonPinModal(pedit.dataset.pinEdit, pedit.dataset.label); return; }
       const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'person-add') addPersonModal();
       if (a === 'enroll') enrollModal();
       if (a === 'code') changeCodeModal();
     });
@@ -209,6 +304,11 @@ export default {
       // Pagina cere mereu un cod setat; fără cod, întâi se setează unul.
       const want = acc.code_configured && acc.rfid_config_open ? 'cards' : 'gate';
       if (want === 'gate' && (view !== 'gate' || gateFor !== acc.code_configured)) { renderGate(acc); gateFor = acc.code_configured; }
+      if (want === 'cards' && (view !== 'cards' || personsFor !== acc.persons_count)) {
+        personsFor = acc.persons_count;
+        view = want;
+        loadPersons();
+      }
       if (want === 'cards') renderCards();
       view = want;
     }

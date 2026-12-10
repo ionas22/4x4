@@ -14,7 +14,7 @@ export function can(needed) {
   return RANK[currentAccess().level] >= RANK[needed];
 }
 
-/** Fereastra „Apropie cartela" (+ tastatură PIN dacă EDGE_ADMIN_PIN este setat). */
+/** Fereastra „Apropie cartela" (+ tastatură PIN: cod de admin sau PIN personal fără cartelă). */
 export function openUnlock(needed = 'user', reason = '') {
   if (document.querySelector('.rfid-orb')) return;
   const acc = currentAccess();
@@ -33,7 +33,7 @@ export function openUnlock(needed = 'user', reason = '') {
         <div class="pin-pad">${['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', 'OK'].map((k) => `<button data-pin="${k}" class="${k === 'OK' ? 'ok' : ''}">${k === 'C' ? icon('backspace') : k}</button>`).join('')}</div>
       </div>` : ''}
     <div class="foot"><button class="btn ghost" data-a="close">Închide</button></div>`, (m, c) => {
-    const dots = () => { const d = $('#pin-dots', m); if (d) d.innerHTML = pin ? '•'.repeat(pin.length) : '<span class="tiny muted">sau introdu PIN-ul de administrator</span>'; };
+    const dots = () => { const d = $('#pin-dots', m); if (d) d.innerHTML = pin ? '•'.repeat(pin.length) : '<span class="tiny muted">sau introdu PIN-ul tău</span>'; };
     dots();
     m.addEventListener('click', async (e) => {
       if (e.target.closest('[data-a="close"]')) { c(); return; }

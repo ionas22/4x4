@@ -179,6 +179,54 @@ class SQLiteStore:
                     );
                     """
                 )
+                # --- Persoane fără cartelă (deblocare doar cu PIN personal, nivel utilizator) ---
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS persons (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'child',
+                        pin_salt TEXT NOT NULL,
+                        pin_hash TEXT NOT NULL,
+                        pin_iterations INTEGER NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                # --- Medicamente programate și dozele lor (istoric aderență) ---
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS medications (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        dose TEXT NOT NULL DEFAULT '',
+                        notes TEXT NOT NULL DEFAULT '',
+                        times_json TEXT NOT NULL,
+                        archived INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS med_doses (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        med_id INTEGER NOT NULL REFERENCES medications(id) ON DELETE CASCADE,
+                        slot_date TEXT NOT NULL,
+                        slot_time TEXT NOT NULL,
+                        due_at TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        taken_at TEXT,
+                        confirmed_by TEXT,
+                        confirmed_via TEXT,
+                        UNIQUE(med_id, slot_date, slot_time)
+                    );
+                    """
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_med_doses_date ON med_doses(slot_date, slot_time);"
+                )
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")
@@ -797,3 +845,187 @@ class SQLiteStore:
 
     async def list_due_reminders(self, now_iso: str) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._list_due_reminders_sync, now_iso)
+
+    # =========================================================================
+    # Persoane fără cartelă (PIN personal) și medicamente / doze
+    # =========================================================================
+
+    def _query_sync(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._require_conn().execute(sql, params).fetchall()
+
+    async def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        return await asyncio.to_thread(self._query_sync, sql, params)
+
+    async def list_persons(self, with_secret: bool = False) -> list[dict[str, Any]]:
+        rows = await self._query("SELECT * FROM persons ORDER BY name COLLATE NOCASE ASC, id ASC")
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = {
+                "id": int(r["id"]),
+                "name": str(r["name"]),
+                "role": str(r["role"]),
+                "created_at": str(r["created_at"]),
+            }
+            if with_secret:
+                item.update(
+                    pin_salt=str(r["pin_salt"]),
+                    pin_hash=str(r["pin_hash"]),
+                    pin_iterations=int(r["pin_iterations"]),
+                )
+            out.append(item)
+        return out
+
+    async def create_person(self, name: str, role: str, salt: str, pin_hash: str, iterations: int) -> dict[str, Any]:
+        now = utc_now_iso()
+        person_id, _ = await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT INTO persons (name, role, pin_salt, pin_hash, pin_iterations, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (name, role, salt, pin_hash, iterations, now),
+        )
+        return {"id": person_id, "name": name, "role": role, "created_at": now}
+
+    async def update_person(self, person_id: int, fields: dict[str, Any]) -> bool:
+        allowed = ("name", "role", "pin_salt", "pin_hash", "pin_iterations")
+        sets = [f"{k} = ?" for k in allowed if k in fields]
+        if not sets:
+            return False
+        params = tuple(fields[k] for k in allowed if k in fields) + (person_id,)
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, f"UPDATE persons SET {', '.join(sets)} WHERE id = ?", params
+        )
+        return count > 0
+
+    async def delete_person(self, person_id: int) -> bool:
+        _, count = await asyncio.to_thread(self._execute_write_sync, "DELETE FROM persons WHERE id = ?", (person_id,))
+        return count > 0
+
+    # ------------------------------------------------------------ medicamente
+    @staticmethod
+    def _med_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+        try:
+            times = [str(t) for t in json.loads(r["times_json"])]
+        except ValueError:
+            times = []
+        return {
+            "id": int(r["id"]),
+            "name": str(r["name"]),
+            "dose": str(r["dose"]),
+            "notes": str(r["notes"]),
+            "times": sorted(times),
+            "archived": bool(r["archived"]),
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+        }
+
+    async def list_medications(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_archived else "WHERE archived = 0"
+        rows = await self._query(f"SELECT * FROM medications {where} ORDER BY name COLLATE NOCASE ASC, id ASC")
+        return [self._med_row_to_dict(r) for r in rows]
+
+    async def get_medication(self, med_id: int) -> dict[str, Any] | None:
+        rows = await self._query("SELECT * FROM medications WHERE id = ?", (med_id,))
+        return self._med_row_to_dict(rows[0]) if rows else None
+
+    async def create_medication(self, name: str, dose: str, notes: str, times: list[str]) -> dict[str, Any]:
+        now = utc_now_iso()
+        med_id, _ = await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT INTO medications (name, dose, notes, times_json, archived, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (name, dose, notes, json.dumps(sorted(set(times))), now, now),
+        )
+        med = await self.get_medication(med_id)
+        assert med is not None
+        return med
+
+    async def update_medication(self, med_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        for key in ("name", "dose", "notes", "archived"):
+            if key in fields:
+                sets.append(f"{key} = ?")
+                params.append(int(fields[key]) if key == "archived" else fields[key])
+        if "times" in fields:
+            sets.append("times_json = ?")
+            params.append(json.dumps(sorted(set(fields["times"]))))
+        if sets:
+            sets.append("updated_at = ?")
+            params.append(utc_now_iso())
+            params.append(med_id)
+            await asyncio.to_thread(
+                self._execute_write_sync, f"UPDATE medications SET {', '.join(sets)} WHERE id = ?", tuple(params)
+            )
+        return await self.get_medication(med_id)
+
+    # ------------------------------------------------------------------ doze
+    @staticmethod
+    def _dose_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+        keys = r.keys()
+        return {
+            "id": int(r["id"]),
+            "med_id": int(r["med_id"]),
+            "med_name": str(r["med_name"]) if "med_name" in keys else None,
+            "med_dose": str(r["med_dose"]) if "med_dose" in keys else None,
+            "slot_date": str(r["slot_date"]),
+            "slot_time": str(r["slot_time"]),
+            "due_at": str(r["due_at"]),
+            "status": str(r["status"]),
+            "taken_at": r["taken_at"],
+            "confirmed_by": r["confirmed_by"],
+            "confirmed_via": r["confirmed_via"],
+        }
+
+    _DOSE_SELECT = """
+        SELECT d.*, m.name AS med_name, m.dose AS med_dose
+        FROM med_doses d JOIN medications m ON m.id = d.med_id
+    """
+
+    async def ensure_dose(self, med_id: int, slot_date: str, slot_time: str, due_at: str) -> bool:
+        """Creează doza (pending) dacă nu există; întoarce True dacă a fost creată acum."""
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync,
+            """
+            INSERT OR IGNORE INTO med_doses (med_id, slot_date, slot_time, due_at, status)
+            VALUES (?, ?, ?, ?, 'pending')
+            """,
+            (med_id, slot_date, slot_time, due_at),
+        )
+        return count > 0
+
+    async def get_dose(self, dose_id: int) -> dict[str, Any] | None:
+        rows = await self._query(self._DOSE_SELECT + " WHERE d.id = ?", (dose_id,))
+        return self._dose_row_to_dict(rows[0]) if rows else None
+
+    async def find_dose(self, med_id: int, slot_date: str, slot_time: str) -> dict[str, Any] | None:
+        rows = await self._query(
+            self._DOSE_SELECT + " WHERE d.med_id = ? AND d.slot_date = ? AND d.slot_time = ?",
+            (med_id, slot_date, slot_time),
+        )
+        return self._dose_row_to_dict(rows[0]) if rows else None
+
+    async def list_doses(self, from_date: str, to_date: str) -> list[dict[str, Any]]:
+        rows = await self._query(
+            self._DOSE_SELECT + " WHERE d.slot_date >= ? AND d.slot_date <= ? ORDER BY d.slot_date, d.slot_time, m.name",
+            (from_date, to_date),
+        )
+        return [self._dose_row_to_dict(r) for r in rows]
+
+    async def list_pending_doses(self) -> list[dict[str, Any]]:
+        rows = await self._query(self._DOSE_SELECT + " WHERE d.status = 'pending' ORDER BY d.due_at")
+        return [self._dose_row_to_dict(r) for r in rows]
+
+    async def set_dose_status(
+        self, dose_id: int, status: str, taken_at: str | None = None, by: str | None = None, via: str | None = None
+    ) -> bool:
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync,
+            "UPDATE med_doses SET status = ?, taken_at = ?, confirmed_by = ?, confirmed_via = ? WHERE id = ?",
+            (status, taken_at, by, via, dose_id),
+        )
+        return count > 0

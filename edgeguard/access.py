@@ -11,6 +11,7 @@ Cartelele demonstrative din profiles.json NU deblochează panoul.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
@@ -32,6 +33,10 @@ PIN_MAX_FAILURES = 5
 PIN_LOCKOUT_SEC = 60.0
 CODE_KV_KEY = "admin_code"
 CODE_ITERATIONS = 120_000
+# PIN-urile personale (4–8 cifre) au oricum entropie mică; hash-ul doar evită stocarea în clar,
+# iar numărul mai mic de iterații ține verificarea sub ~0,5s pe RPi 4 pentru câteva persoane.
+PERSON_PIN_ITERATIONS = 20_000
+PERSON_ROLES: dict[str, str] = {"child": "Copil", "senior": "Senior", "adult": "Adult"}
 # Cât timp rămâne deschisă configurarea cartelelor după introducerea codului de admin
 RFID_CONFIG_WINDOW_SEC = 10 * 60.0
 
@@ -60,6 +65,8 @@ _GUEST_ANY = frozenset(
         "/api/access/pin",
     }
 )
+# Prefixe GET de citire permise în modul dashboard (ecranul de medicamente pentru senior)
+_GUEST_GET_PREFIX = ("/api/meds",)
 _USER_PATHS = frozenset(
     {
         "/api/acknowledge",
@@ -75,7 +82,7 @@ def required_level(method: str, path: str) -> Level:
     """Nivelul minim pentru o rută de control loopback; implicit admin pentru orice rută nelistată."""
     if path in ("/", "/ws") or path == "/app" or path.startswith("/app/"):
         return "guest"
-    if path in _GUEST_ANY or (method == "GET" and path in _GUEST_GET):
+    if path in _GUEST_ANY or (method == "GET" and (path in _GUEST_GET or path.startswith(_GUEST_GET_PREFIX))):
         return "guest"
     if path in _USER_PATHS or path == "/api/notes" or path.startswith("/api/notes/"):
         return "user"
@@ -101,6 +108,7 @@ class PanelAccess:
         self.expires_mono: float | None = None
         self.pin_failures = 0
         self.pin_locked_until_mono: float | None = None
+        self.persons_count = 0
 
     # ------------------------------------------------------------- stare
     @property
@@ -207,12 +215,66 @@ class PanelAccess:
         self.login(level, label, via="rfid", uid=uid, role=role)
         return level
 
-    def check_pin(self, pin: str, now_mono: float | None = None) -> Literal["ok", "bad", "locked", "disabled"]:
-        """Deblocare din ecranul de blocare cu codul de admin (sesiune admin)."""
-        result = self.verify_code(pin, now_mono)
-        if result == "ok":
+    async def refresh_persons(self) -> None:
+        self.persons_count = len(await self.store.list_persons())
+
+    @staticmethod
+    def hash_person_pin(pin: str) -> dict[str, Any]:
+        salt = secrets.token_hex(16)
+        return {
+            "pin_salt": salt,
+            "pin_hash": hash_code(pin, salt, PERSON_PIN_ITERATIONS),
+            "pin_iterations": PERSON_PIN_ITERATIONS,
+        }
+
+    async def find_person_by_pin(self, pin: str, exclude_id: int | None = None) -> dict[str, Any] | None:
+        persons = await self.store.list_persons(with_secret=True)
+
+        def _match() -> dict[str, Any] | None:
+            for p in persons:
+                if p["id"] == exclude_id:
+                    continue
+                candidate = hash_code(pin, p["pin_salt"], int(p["pin_iterations"]))
+                if hmac.compare_digest(candidate, p["pin_hash"]):
+                    return {k: p[k] for k in ("id", "name", "role")}
+            return None
+
+        return await asyncio.to_thread(_match)
+
+    async def pin_conflicts(self, pin: str, exclude_id: int | None = None) -> bool:
+        """Un PIN personal trebuie să fie unic și diferit de codul de admin."""
+        if self._code_matches(pin):
+            return True
+        return await self.find_person_by_pin(pin, exclude_id) is not None
+
+    async def check_pin(
+        self, pin: str, now_mono: float | None = None
+    ) -> tuple[Literal["ok", "bad", "locked", "disabled"], dict[str, Any] | None]:
+        """Deblocare din ecranul de blocare: codul de admin (sesiune admin) sau PIN-ul unei persoane
+        fără cartelă (sesiune utilizator). Greșelile se numără comun: 5 -> blocare 60s."""
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        if not self.code_configured and self.persons_count == 0:
+            return "disabled", None
+        if self.pin_locked_until_mono is not None and now_mono < self.pin_locked_until_mono:
+            return "locked", None
+        if self.code_configured and self._code_matches(pin):
+            self.pin_failures = 0
+            self.pin_locked_until_mono = None
             self.login("admin", "Cod administrator", via="pin")
-        return result
+            return "ok", None
+        person = await self.find_person_by_pin(pin) if self.persons_count else None
+        if person is not None:
+            self.pin_failures = 0
+            self.pin_locked_until_mono = None
+            self.login("user", person["name"], via="person_pin", role=person["role"])
+            self.session["person_id"] = person["id"]  # type: ignore[index]
+            return "ok", person
+        self.pin_failures += 1
+        if self.pin_failures >= PIN_MAX_FAILURES:
+            self.pin_failures = 0
+            self.pin_locked_until_mono = now_mono + PIN_LOCKOUT_SEC
+            return "locked", None
+        return "bad", None
 
     def snapshot(self) -> dict[str, Any]:
         level = self.effective_level()
@@ -226,7 +288,8 @@ class PanelAccess:
             "session": dict(self.session) if self.session else None,
             "expires_in_sec": remaining,
             "idle_timeout_sec": int(self.idle_timeout_sec),
-            "pin_enabled": self.code_configured,
+            "pin_enabled": self.code_configured or self.persons_count > 0,
+            "persons_count": self.persons_count,
             "code_configured": self.code_configured,
             "rfid_config_open": self.rfid_config_open() if level == "admin" else False,
         }

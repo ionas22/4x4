@@ -38,8 +38,8 @@ export default {
         <div class="card-head"><h2>Acces &amp; cartele</h2>${acc.session ? `<button class="btn sm" data-a="lock">${icon('lock')}Blochează</button>` : ''}</div>
         <button class="card-row" data-a="cards" style="width:100%;text-align:left">
           <span class="lk" style="width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(135deg,var(--orange),var(--pink))"><span style="width:17px;height:17px">${icon('fingerprint')}</span></span>
-          <div class="grow"><div class="small strong">Configurare cartele RFID</div>
-            <div class="tiny muted">${cards.length} cartele · ${admins} admin · ${acc.code_configured ? 'protejat cu cod' : 'cod de admin nesetat'}</div></div>
+          <div class="grow"><div class="small strong">Cartele RFID &amp; persoane cu PIN</div>
+            <div class="tiny muted">${cards.length} cartele · ${admins} admin · ${acc.persons_count || 0} cu PIN · ${acc.code_configured ? 'protejat cu cod' : 'cod de admin nesetat'}</div></div>
           <span style="width:16px;height:16px;color:var(--muted)">${icon(acc.code_configured ? 'lock' : 'chevronRight')}</span>
         </button>
         ${acc.setup_mode ? `<div class="notice warn" style="margin-top:10px">${icon('alert')}<div>Mod configurare: nu există încă nicio cartelă de administrator, deci panoul este deschis complet.</div></div>` : ''}

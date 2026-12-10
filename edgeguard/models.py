@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TelemetryIn(BaseModel):
@@ -196,3 +197,41 @@ class CodeSetIn(BaseModel):
 
     new_code: str = Field(..., pattern=r"^\d{4,8}$")
     current_code: str | None = Field(default=None, pattern=r"^\d{4,8}$")
+
+
+# =============================================================================
+# Persoane fără cartelă (PIN personal) și medicamente
+# =============================================================================
+
+
+class PersonCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=40)
+    role: Literal["child", "senior", "adult"] = "child"
+    pin: str = Field(..., pattern=r"^\d{4,8}$")
+
+
+class PersonUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=40)
+    role: Literal["child", "senior", "adult"] | None = None
+    pin: str | None = Field(default=None, pattern=r"^\d{4,8}$")
+
+
+class MedicationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=60)
+    dose: str = Field(default="", max_length=40)
+    notes: str = Field(default="", max_length=200)
+    times: list[str] = Field(..., min_length=1, max_length=8)
+
+    @field_validator("times")
+    @classmethod
+    def _check_times(cls, v: list[str]) -> list[str]:
+        for t in v:
+            if not re.match(_HHMM, t):
+                raise ValueError(f"Oră invalidă: {t} (format HH:MM)")
+        return sorted(set(v))

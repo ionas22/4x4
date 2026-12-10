@@ -13,11 +13,13 @@ import alerts from './pages/alerts.js';
 import notes from './pages/notes.js';
 import settings from './pages/settings.js';
 import cards from './pages/cards.js';
+import senior from './pages/senior.js';
 
-const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards };
+const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards, medicamente: senior };
 // [id, pictogramă, etichetă, nivel minim]
 const NAV = [
   ['acasa', 'home', 'Acasă', 'guest'],
+  ['medicamente', 'pill', 'Medicamente', 'guest'],
   ['climat', 'thermo', 'Climat', 'user'],
   ['vreme', 'cloud', 'Vreme', 'user'],
   ['alerte', 'bell', 'Alerte', 'guest'],
