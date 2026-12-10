@@ -114,6 +114,8 @@ class EdgeGuardHub:
         self._outbox_retry_due_mono: dict[int, float] = {}
         # Fereastră storm-shedding outbox (time.monotonic()): degradare text-only pentru warning/info
         self._outbox_storm_until_mono: float = 0.0
+        # Ultima detecție vizuală care ar fi declanșat vision_roi_alert (episoade de prezență)
+        self._vision_last_trigger_mono: float | None = None
 
         # Diagnostic hardware #27 (Relay-Induced Rail Sag) & #35 (Brownout Recurent), exclusiv time.monotonic()
         self._last_relay_transition_mono: float | None = None
@@ -791,7 +793,20 @@ class EdgeGuardHub:
                 if require_both
                 else (payload.person_present or payload.motion_in_roi)
             )
+            # O singură alertă pe „episod” de prezență: cât timp persoana e văzută continuu (camera
+            # raportează la ~10 s), nu se repetă alerta; un episod nou începe după `episode_gap_seconds`
+            # fără detecție. 0 = comportamentul vechi (doar cooldown-ul).
+            episode_gap = float(vision_rule.get("episode_gap_seconds", 300))
+            prev_seen = self._vision_last_trigger_mono
+            same_episode = (
+                triggered
+                and episode_gap > 0
+                and prev_seen is not None
+                and (now_mono - prev_seen) < episode_gap
+            )
             if triggered:
+                self._vision_last_trigger_mono = now_mono
+            if triggered and not same_episode:
                 suppress_rfid = bool(vision_rule.get("suppress_when_authorized_rfid", False))
                 rfid_window = float(
                     rules["pir_requires_rfid_window_sec"].get("window_seconds", 20)

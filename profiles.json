@@ -67,7 +67,8 @@
           "suppress_when_authorized_rfid": false,
           "relay_on_trigger": false,
           "severity": "warning",
-          "cooldown_seconds": 60
+          "cooldown_seconds": 900,
+          "episode_gap_seconds": 300
         }
       }
     },
@@ -107,7 +108,8 @@
           "suppress_when_authorized_rfid": true,
           "relay_on_trigger": false,
           "severity": "critical",
-          "cooldown_seconds": 30
+          "cooldown_seconds": 30,
+          "episode_gap_seconds": 0
         }
       }
     },
@@ -147,7 +149,8 @@
           "suppress_when_authorized_rfid": true,
           "relay_on_trigger": false,
           "severity": "warning",
-          "cooldown_seconds": 60
+          "cooldown_seconds": 900,
+          "episode_gap_seconds": 300
         }
       }
     }

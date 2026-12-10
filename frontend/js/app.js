@@ -210,6 +210,7 @@ function updateSidebar(s) {
   const unread = (s?.events || []).filter((e) => !e.acknowledged).length;
   const notesInfo = s?.home?.notes;
   setBadge('alerte', unread);
+  sidebar.querySelector('a[data-id="alerte"] .badge')?.classList.toggle('crit', (s?.events || []).some((e) => !e.acknowledged && e.severity === 'critical'));
   setBadge('notite', notesInfo ? notesInfo.overdue || 0 : 0);
 
   const alarmBtn = $('#sb-alarm');
@@ -253,7 +254,6 @@ function route() {
 window.addEventListener('hashchange', route);
 
 // ------------------------------------------------ Banner alarmă & toasts
-let lastEventId = null;
 let lastSessionKey = null;
 function handleState(s) {
   if (s?.home?.timezone) setTimezone(s.home.timezone);
@@ -272,7 +272,8 @@ function handleState(s) {
 
   const slot = $('#banner-slot');
   const a = s?.alarm;
-  if (a?.active && !a.acknowledged) {
+  // Doar alarmele critice (gaz, SOS) mai apar ca bandă sus; restul se văd doar la clopoțelul Alerte.
+  if (a?.active && !a.acknowledged && a.level === 'critical') {
     const rules = (a.active_rules || []).map(ruleLabel).join(', ');
     slot.innerHTML = `<div class="alarm-banner">${icon('alert')}
       <div>Alarmă ${a.level === 'critical' ? 'CRITICĂ' : 'activă'}${rules ? ` · ${esc(rules)}` : ''}</div>
@@ -318,13 +319,7 @@ function handleState(s) {
     } else pill?.remove();
   }
 
-  const events = s?.events || [];
-  const maxId = events.reduce((m, e) => Math.max(m, e.id), 0);
-  if (lastEventId !== null && maxId > lastEventId) {
-    events.filter((e) => e.id > lastEventId && !e.acknowledged).slice(0, 3).reverse()
-      .forEach((e) => toast(e.message, e.severity === 'info' ? 'info' : e.severity));
-  }
-  lastEventId = maxId;
+  // Alertele noi nu mai apar ca mesaje pop-up: se numără doar pe clopoțelul din meniu.
 
   let lost = $('#conn-lost');
   if (!live.connected) {

@@ -691,3 +691,43 @@ async def test_power_brownout_recurrent_and_uplink_drop_correlated(
     assert resp3.relay is False
     assert await _count_events(hub_module, "power_brownout") == 2
 
+
+
+async def test_vision_roi_alert_once_per_presence_episode(
+    hub_module: Any,
+    fake_clock: FakeMonotonicClock,
+) -> None:
+    """Profil senior: o persoană văzută continuu (raport la 10 s) dă o singură alertă, nu una pe minut."""
+    h = hub_module.hub
+    h.active_profile = "senior"
+    h.demo_mode = False
+
+    def seen() -> Any:
+        return hub_module.VisionIn(
+            person_present=True,
+            motion_in_roi=True,
+            roi_id="main_zone",
+            confidence=1.0,
+            timestamp="2026-12-10T12:00:00Z",
+        )
+
+    await h.process_vision(seen())
+    assert await _count_events(hub_module, "vision_roi_alert") == 1
+    await h.acknowledge()
+
+    # 30 de minute de prezență continuă: nicio alertă nouă
+    for _ in range(180):
+        fake_clock.advance(10.0)
+        await h.process_vision(seen())
+    assert await _count_events(hub_module, "vision_roi_alert") == 1
+
+    # Persoana pleacă 6 minute, apoi revine: episod nou -> o alertă nouă
+    fake_clock.advance(360.0)
+    await h.process_vision(seen())
+    assert await _count_events(hub_module, "vision_roi_alert") == 2
+
+    # Plecare scurtă (2 min) și revenire: același episod, fără alertă
+    await h.acknowledge()
+    fake_clock.advance(120.0)
+    await h.process_vision(seen())
+    assert await _count_events(hub_module, "vision_roi_alert") == 2
