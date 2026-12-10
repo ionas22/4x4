@@ -231,6 +231,24 @@ class SQLiteStore:
                 med_cols = {str(r["name"]) for r in cur.execute("PRAGMA table_info(medications)").fetchall()}
                 if "person_id" not in med_cols:
                     cur.execute("ALTER TABLE medications ADD COLUMN person_id INTEGER")
+                # --- Telefoane asociate (aplicația mobilă); token-ul se păstrează doar ca hash SHA-256 ---
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS devices (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        mode TEXT NOT NULL DEFAULT 'normal',
+                        created_at TEXT NOT NULL,
+                        last_seen_at TEXT,
+                        revoked INTEGER NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                if "barcode" not in {
+                    str(r["name"]) for r in cur.execute("PRAGMA table_info(medications)").fetchall()
+                }:
+                    cur.execute("ALTER TABLE medications ADD COLUMN barcode TEXT")
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")
@@ -936,6 +954,7 @@ class SQLiteStore:
             "notes": str(r["notes"]),
             "times": sorted(times),
             "person_id": r["person_id"],
+            "barcode": r["barcode"] if "barcode" in r.keys() else None,
             "archived": bool(r["archived"]),
             "created_at": str(r["created_at"]),
             "updated_at": str(r["updated_at"]),
@@ -976,7 +995,7 @@ class SQLiteStore:
     async def update_medication(self, med_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
         sets: list[str] = []
         params: list[Any] = []
-        for key in ("name", "dose", "notes", "archived", "person_id"):
+        for key in ("name", "dose", "notes", "archived", "person_id", "barcode"):
             if key in fields:
                 sets.append(f"{key} = ?")
                 params.append(int(fields[key]) if key == "archived" else fields[key])
@@ -1057,5 +1076,45 @@ class SQLiteStore:
             self._execute_write_sync,
             "UPDATE med_doses SET status = ?, taken_at = ?, confirmed_by = ?, confirmed_via = ? WHERE id = ?",
             (status, taken_at, by, via, dose_id),
+        )
+        return count > 0
+
+    # --------------------------------------------------------------- telefoane
+    @staticmethod
+    def _device_row(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(r["id"]),
+            "name": str(r["name"]),
+            "mode": str(r["mode"]),
+            "created_at": str(r["created_at"]),
+            "last_seen_at": r["last_seen_at"],
+            "revoked": bool(r["revoked"]),
+        }
+
+    async def create_device(self, name: str, token_hash: str, mode: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        device_id, _ = await asyncio.to_thread(
+            self._execute_write_sync,
+            "INSERT INTO devices (name, token_hash, mode, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+            (name, token_hash, mode, now, now),
+        )
+        return {"id": device_id, "name": name, "mode": mode, "created_at": now, "last_seen_at": now, "revoked": False}
+
+    async def get_device_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        rows = await self._query("SELECT * FROM devices WHERE token_hash = ? AND revoked = 0", (token_hash,))
+        return self._device_row(rows[0]) if rows else None
+
+    async def list_devices(self) -> list[dict[str, Any]]:
+        rows = await self._query("SELECT * FROM devices WHERE revoked = 0 ORDER BY created_at DESC")
+        return [self._device_row(r) for r in rows]
+
+    async def update_device(self, device_id: int, fields: dict[str, Any]) -> bool:
+        allowed = ("name", "mode", "last_seen_at", "revoked")
+        sets = [f"{k} = ?" for k in allowed if k in fields]
+        if not sets:
+            return False
+        params = tuple(int(fields[k]) if k == "revoked" else fields[k] for k in allowed if k in fields) + (device_id,)
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", params
         )
         return count > 0

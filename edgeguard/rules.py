@@ -129,6 +129,12 @@ class EdgeGuardHub:
         # (edgeguard.access.PanelAccess), atașate din api.py
         self.home: Any = None
         self.access: Any = None
+        self.devices: Any = None
+        # Sesiunea fiecărui client WS (None = kiosk); telefoanele primesc starea lor proprie
+        self.ws_access: dict[Any, Any] = {}
+        # Telefoane care privesc camera live: nume -> ultima cerere (monotonic)
+        self.camera_viewers: dict[str, float] = {}
+        self._camera_view_logged: dict[str, float] = {}
 
     def _load_profiles(self) -> dict[str, Any]:
         if not PROFILES_PATH.is_file():
@@ -906,6 +912,7 @@ class EdgeGuardHub:
                 "acknowledged": self.alarm_acknowledged,
             },
             "last_unknown_rfid": self.last_unknown_rfid,
+            "camera_viewers": self.active_camera_viewers(),
             "rfid_cards": self._merge_rfid_cards(db_rfid_cards),
             "careledger_active": list(self.careledger_active_sessions.values()),
             "events": events,
@@ -945,15 +952,47 @@ class EdgeGuardHub:
     async def broadcast_state(self) -> None:
         if not self.ws_clients:
             return
-        snapshot = await self.build_ws_snapshot(msg_type="state_update")
-        dead: list[WebSocket] = []
+        # Un snapshot pentru fiecare sesiune (kiosk + fiecare telefon): nivelul și datele diferă.
+        groups: dict[int, tuple[Any, list[WebSocket]]] = {}
         for ws in list(self.ws_clients):
-            try:
-                await ws.send_json(snapshot)
-            except Exception:
-                dead.append(ws)
+            acc = self.ws_access.get(ws)
+            groups.setdefault(id(acc), (acc, []))[1].append(ws)
+        dead: list[WebSocket] = []
+        for acc, sockets in groups.values():
+            if acc is not None and self.access is not None:
+                with self.access.use(acc):
+                    snapshot = await self.build_ws_snapshot(msg_type="state_update")
+            else:
+                snapshot = await self.build_ws_snapshot(msg_type="state_update")
+            for ws in sockets:
+                try:
+                    await ws.send_json(snapshot)
+                except Exception:
+                    dead.append(ws)
         for ws in dead:
             self.ws_clients.discard(ws)
+            self.ws_access.pop(ws, None)
+
+    async def note_camera_viewer(self, device_name: str, session: dict[str, Any]) -> None:
+        """Camera privită de pe un telefon: indicator pe panou + jurnal (cel mult o dată la 10 min)."""
+        now = time.monotonic()
+        is_new = now - self.camera_viewers.get(device_name, 0.0) > 15
+        self.camera_viewers[device_name] = now
+        if now - self._camera_view_logged.get(device_name, -1e9) >= 600:
+            self._camera_view_logged[device_name] = now
+            who = session.get("label")
+            await self.store.insert_event(
+                rule="camera_remote_view",
+                severity="info",
+                message=f"Camera live este privită de pe telefonul „{device_name}”{f' ({who})' if who else ''}.",
+                acknowledged=True,
+            )
+        if is_new:
+            await self.broadcast_state()
+
+    def active_camera_viewers(self) -> list[str]:
+        now = time.monotonic()
+        return sorted(name for name, seen in self.camera_viewers.items() if now - seen <= 15)
 
     # -------------------------------------------------------------------------
     # Delegare către worker-ele din edgeguard.workers (păstrează interfața de metode pe hub)

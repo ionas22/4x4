@@ -24,6 +24,7 @@ _SAFE_DIR = Path(tempfile.mkdtemp(prefix="edgeguard-tests-"))
 os.environ["EDGE_SSD_MOUNT"] = str(_SAFE_DIR / "unmounted_ssd")
 os.environ["EDGE_FALLBACK_DB"] = str(_SAFE_DIR / "events.db")
 os.environ["EDGE_STATE_PATH"] = str(_SAFE_DIR / "runtime_state.json")
+os.environ["EDGE_MOBILE_ENABLED"] = "false"  # nu prelua valoarea din /opt/edge_guard/.env
 os.environ["TELEGRAM_BOT_TOKEN"] = ""
 os.environ["TELEGRAM_CHAT_ID"] = ""
 TEST_API_KEY = "test-edgeguard-api-key-2026"

@@ -12,6 +12,8 @@ Cartelele demonstrative din profiles.json NU deblochează panoul.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import hmac
 import os
@@ -63,6 +65,8 @@ _GUEST_ANY = frozenset(
         "/api/access/ping",
         "/api/access/logout",
         "/api/access/pin",
+        "/api/device/self",
+        "/api/sos",
     }
 )
 # Medicamentele: nivel utilizator + verificare suplimentară `meds_scope()` (doar vârstnicul sau adminul)
@@ -95,22 +99,60 @@ def has_level(current: str, needed: str) -> bool:
     return LEVEL_RANK.get(current, 0) >= LEVEL_RANK.get(needed, 2)
 
 
-class PanelAccess:
-    def __init__(self, store: SQLiteStore) -> None:
-        self.store = store
-        self.idle_timeout_sec = float(os.environ.get("EDGE_PANEL_IDLE_SEC", "300") or 300)
+class _SharedAccessState:
+    """Starea comună tuturor ecranelor (kiosk + telefoane): cod de admin, cartele, persoane și
+    limitarea încercărilor PIN (5 greșeli pe orice ecran -> blocare 60s peste tot)."""
+
+    def __init__(self) -> None:
         # Codul de admin: salvat ca hash PBKDF2 în SQLite (kv_settings); EDGE_ADMIN_PIN servește doar
         # ca valoare inițială până la setarea unui cod din panou.
         self.env_code = os.environ.get("EDGE_ADMIN_PIN", "").strip()
         self.code_record: dict[str, Any] | None = None
-        self.rfid_config_until_mono: float | None = None
         self.admin_cards_configured = False
-        self.level: Level = "guest"
-        self.session: dict[str, Any] | None = None
-        self.expires_mono: float | None = None
         self.pin_failures = 0
         self.pin_locked_until_mono: float | None = None
         self.persons_count = 0
+
+
+def _shared(name: str) -> property:
+    return property(
+        lambda self: getattr(self._shared, name),
+        lambda self, value: setattr(self._shared, name, value),
+    )
+
+
+class PanelAccess:
+    """Sesiunea unui ecran. Kiosk-ul are una; fiecare telefon asociat are propria sesiune (`is_device`)."""
+
+    env_code = _shared("env_code")
+    code_record = _shared("code_record")
+    admin_cards_configured = _shared("admin_cards_configured")
+    pin_failures = _shared("pin_failures")
+    pin_locked_until_mono = _shared("pin_locked_until_mono")
+    persons_count = _shared("persons_count")
+
+    def __init__(
+        self, store: SQLiteStore, shared: _SharedAccessState | None = None, device: dict[str, Any] | None = None
+    ) -> None:
+        self.store = store
+        self._shared = shared or _SharedAccessState()
+        # Telefonul asociat căruia îi aparține sesiunea (None = ecranul kiosk)
+        self.device = device
+        # Telefonul e personal: ieșirea automată poate fi mai lungă decât pe panoul comun.
+        idle_key = "EDGE_DEVICE_IDLE_SEC" if device is not None else "EDGE_PANEL_IDLE_SEC"
+        self.idle_timeout_sec = float(os.environ.get(idle_key, "") or (900 if device is not None else 300))
+        self.rfid_config_until_mono: float | None = None
+        self.level: Level = "guest"
+        self.session: dict[str, Any] | None = None
+        self.expires_mono: float | None = None
+
+    @property
+    def is_device(self) -> bool:
+        return self.device is not None
+
+    def sibling(self, device: dict[str, Any]) -> "PanelAccess":
+        """Sesiune nouă pentru un telefon, cu aceleași reguli comune."""
+        return PanelAccess(self.store, self._shared, device=device)
 
     # ------------------------------------------------------------- stare
     @property
@@ -183,7 +225,8 @@ class PanelAccess:
         return False
 
     def effective_level(self, now_mono: float | None = None) -> Level:
-        if self.setup_mode:
+        # Modul configurare (fără cartelă de admin) deschide doar ecranul kiosk, nu și telefoanele.
+        if self.setup_mode and not self.is_device:
             return "admin"
         self.expire_if_needed(now_mono)
         return self.level
@@ -289,6 +332,12 @@ class PanelAccess:
             return "admin", None
         return "none", None
 
+    def camera_allowed(self) -> bool:
+        """Camera live: nivel utilizator, dar nu pentru copiii intrați cu PIN."""
+        if not has_level(self.effective_level(), "user"):
+            return False
+        return (self.session or {}).get("role") != "child"
+
     def snapshot(self) -> dict[str, Any]:
         level = self.effective_level()
         remaining = None
@@ -304,6 +353,41 @@ class PanelAccess:
             "pin_enabled": self.code_configured or self.persons_count > 0,
             "persons_count": self.persons_count,
             "meds_access": self.meds_scope()[0],
+            "device": {k: self.device[k] for k in ("id", "name", "mode")} if self.device else None,
+            "camera_allowed": self.camera_allowed(),
             "code_configured": self.code_configured,
             "rfid_config_open": self.rfid_config_open() if level == "admin" else False,
         }
+
+
+# =============================================================================
+# Ruterul de acces: codul existent folosește un singur obiect `access`; cererile venite de la un
+# telefon rulează cu sesiunea acelui telefon (contextvar), restul cu sesiunea kiosk-ului.
+# =============================================================================
+
+_current_access: contextvars.ContextVar["PanelAccess | None"] = contextvars.ContextVar(
+    "edgeguard_current_access", default=None
+)
+
+
+class AccessRouter:
+    def __init__(self, kiosk: PanelAccess) -> None:
+        object.__setattr__(self, "kiosk", kiosk)
+
+    @property
+    def current(self) -> PanelAccess:
+        return _current_access.get() or self.kiosk
+
+    @contextlib.contextmanager
+    def use(self, acc: "PanelAccess | None"):
+        token = _current_access.set(acc)
+        try:
+            yield acc or self.kiosk
+        finally:
+            _current_access.reset(token)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.current, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self.current, name, value)

@@ -12,6 +12,7 @@ export function currentAccess() {
 
 export function can(needed) {
   if (needed === 'meds') return canMeds();
+  if (needed === 'camera') return canCamera();
   return RANK[currentAccess().level] >= RANK[needed];
 }
 
@@ -19,6 +20,18 @@ export function can(needed) {
 export function canMeds() {
   const acc = currentAccess();
   return acc.meds_access === 'senior' || acc.meds_access === 'admin';
+}
+
+/** Camera live: utilizator sau admin, dar nu copiii intrați cu PIN. */
+export function canCamera() {
+  const acc = currentAccess();
+  if (acc.camera_allowed !== undefined) return !!acc.camera_allowed;
+  return RANK[acc.level] >= RANK.user;
+}
+
+/** Ecranul curent este un telefon asociat (aplicația mobilă), nu panoul din casă. */
+export function isDevice() {
+  return !!currentAccess().device;
 }
 
 export const MEDS_LOCKED_MSG = 'Pagina „Medicamente” este doar pentru persoana vârstnică. Introdu PIN-ul ei.';
@@ -32,7 +45,7 @@ export function openUnlock(needed = 'user', reason = '') {
   const close = openModal(`
     <div style="text-align:center;padding:6px 0 2px">
       <div class="rfid-orb">${icon('fingerprint')}</div>
-      <h3 style="margin-top:14px">Apropie cartela de cititor</h3>
+      <h3 style="margin-top:14px">${isDevice() ? 'Introdu PIN-ul tău' : 'Apropie cartela de cititor'}</h3>
       <div class="small muted" style="margin-top:6px;line-height:1.5">${esc(reason || `Această funcție necesită o cartelă de ${LEVEL_NAMES[needed]?.toLowerCase() || 'utilizator'}.`)}</div>
       <div class="tiny muted" style="margin-top:6px">Acum: ${esc(LEVEL_NAMES[acc.level])}</div>
     </div>
@@ -42,7 +55,7 @@ export function openUnlock(needed = 'user', reason = '') {
         <div class="pin-pad">${['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', 'OK'].map((k) => `<button data-pin="${k}" class="${k === 'OK' ? 'ok' : ''}">${k === 'C' ? icon('backspace') : k}</button>`).join('')}</div>
       </div>` : ''}
     <div class="foot"><button class="btn ghost" data-a="close">Închide</button></div>`, (m, c) => {
-    const dots = () => { const d = $('#pin-dots', m); if (d) d.innerHTML = pin ? '•'.repeat(pin.length) : '<span class="tiny muted">sau introdu PIN-ul tău</span>'; };
+    const dots = () => { const d = $('#pin-dots', m); if (d) d.innerHTML = pin ? '•'.repeat(pin.length) : `<span class="tiny muted">${isDevice() ? 'PIN personal sau cod de admin' : 'sau introdu PIN-ul tău'}</span>`; };
     dots();
     m.addEventListener('click', async (e) => {
       if (e.target.closest('[data-a="close"]')) { c(); return; }

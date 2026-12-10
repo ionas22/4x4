@@ -76,7 +76,7 @@ flowchart LR
 | [`infra/rpi4/start_kiosk.sh`](infra/rpi4/start_kiosk.sh) & [`infra/rpi4/fstab_ssd.example`](infra/rpi4/fstab_ssd.example) | Wrapper Chromium `--kiosk` nativ pe Wayland cu așteptare `/health`, curățare `Singleton*` și configurare audio PipeWire (`wpctl`), plus exemplu opțional `/etc/fstab` pentru Micro SSD (`/mnt/ssd`). |
 | [`infra/rpi4/systemd/edge-core.service`](infra/rpi4/systemd/edge-core.service), [`edge-vision.service`](infra/rpi4/systemd/edge-vision.service), [`edge-serial-bridge.service`](infra/rpi4/systemd/edge-serial-bridge.service), [`wlan0-powersave.service`](infra/rpi4/systemd/wlan0-powersave.service) | Unități systemd least-privilege (`hub.py` cu `EDGE_HOST`/`EDGE_PORT`, `vision.py`, Plan B USB `serial_bridge.py` dezactivat implicit și `wlan0-powersave.service`). |
 | [`.env.example`](.env.example), [`requirements.txt`](requirements.txt), [`requirements-vision.txt`](requirements-vision.txt), [`requirements-dev.txt`](requirements-dev.txt) | Template variabile de mediu și liste fixate de dependențe Python 3.11 (hub, vision, teste). |
-| [`tests/`](tests/conftest.py) & [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Suită `pytest` fără hardware ([`test_access.py`](tests/test_access.py), [`test_validation.py`](tests/test_validation.py), [`test_rule_engine.py`](tests/test_rule_engine.py), [`test_security.py`](tests/test_security.py), [`test_workers_and_state.py`](tests/test_workers_and_state.py), [`test_serial_and_vision.py`](tests/test_serial_and_vision.py), [`test_panel_access.py`](tests/test_panel_access.py), [`test_persons_and_meds.py`](tests/test_persons_and_meds.py)) și pipeline CI GitHub Actions (Python 3.11 + Node 20). |
+| [`tests/`](tests/conftest.py) & [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Suită `pytest` fără hardware ([`test_access.py`](tests/test_access.py), [`test_validation.py`](tests/test_validation.py), [`test_rule_engine.py`](tests/test_rule_engine.py), [`test_security.py`](tests/test_security.py), [`test_workers_and_state.py`](tests/test_workers_and_state.py), [`test_serial_and_vision.py`](tests/test_serial_and_vision.py), [`test_panel_access.py`](tests/test_panel_access.py), [`test_persons_and_meds.py`](tests/test_persons_and_meds.py), [`test_mobile_app.py`](tests/test_mobile_app.py)) și pipeline CI GitHub Actions (Python 3.11 + Node 20). |
 | [`index.html`](index.html), [`src/App.tsx`](src/App.tsx), [`src/infraGenerator.ts`](src/infraGenerator.ts) | Consola web React/Vite de configurare Faza 0–5, preview kiosk 1:1 și generator de artefacte exportabile (separată de [`kiosk/index.html`](kiosk/index.html)). |
 
 ---
@@ -148,6 +148,27 @@ Interfața principală a kiosk-ului este un panou de comandă pentru ambianța c
 - Vârstnicul confirmă cu butonul **„Am luat pastila”** (cu până la 30 min înainte de oră). Doza neconfirmată în 60 min devine **ratată** și apare ca avertisment în Alerte.
 - Pagina arată următorul medicament (text mare), lista de azi, aderența pe 7 zile și un istoric pe 30 de zile pe medicament.
 - API (loopback, doar vârstnic/admin): `GET /api/meds`, `GET /api/meds/history?days=`, `POST|PUT|DELETE /api/meds/manage[/{id}]`, `POST /api/meds/confirm-now`, `POST /api/meds/doses/{id}/confirm`. Persoane: `GET|POST /api/persons`, `PATCH|DELETE /api/persons/{id}`.
+
+### Aplicația pentru telefon (`http://<ip-pi>:8000/app/m/`)
+
+Telefonul deschide **același panou**, adaptat pentru ecran mic, plus un **mod accesibil** pentru persoane nevăzătoare. Nu e nevoie de componente noi, de certificat sau de microfon: se folosesc ecranul, difuzorul, vibrațiile și camera foto a telefonului. Funcția e **oprită implicit** (`EDGE_MOBILE_ENABLED=false`); cu ea oprită, hub-ul se comportă exact ca înainte (rutele panoului acceptă doar localhost).
+
+| Comandă | Efect |
+| --- | --- |
+| `sudo bash infra/rpi4/mobile_app.sh on` | instalează codul și permite accesul telefoanelor asociate |
+| `sudo bash infra/rpi4/mobile_app.sh off` | oprește accesul telefoanelor; panoul din casă rămâne neschimbat |
+| `sudo bash infra/rpi4/mobile_app.sh revert` | reinstalează exact varianta de dinainte (tag `v1-kiosk`); datele se păstrează |
+| `bash infra/rpi4/mobile_app.sh status` | arată starea |
+
+- **Asociere fără certificat:** administratorul deschide pe panou *Setări → Telefoane → Asociază* și telefonul scanează codul QR (valabil 5 minute, o singură folosire). Telefonul primește un cookie `HttpOnly`, `SameSite=Strict`, iar hub-ul păstrează doar hash-ul SHA-256 al token-ului. Fără asociere, telefonul vede doar paginile statice; rețeaua izolată a Arduino-ului (`192.168.4.x`) nu are acces. Telefoanele se pot dezasocia oricând.
+- **Fără HTTPS:** traficul pe Wi-Fi-ul de acasă nu e criptat de aplicație (PIN-ul, imaginile camerei, cookie-ul). E protejat doar de parola Wi-Fi-ului, deci folosește aplicația doar pe o rețea în care ai încredere.
+- **Sesiune proprie pe fiecare telefon:** intrarea cu PIN pe telefon nu deblochează panoul din casă și invers. Regulile rămân aceleași (PIN personal → utilizator, cod de admin → administrator, 5 greșeli → blocare 60 s pe toate ecranele). Ieșirea automată are loc după `EDGE_DEVICE_IDLE_SEC` (implicit 15 min). Modul configurare nu se aplică telefoanelor.
+- **Camera live:** pagina *Cameră* (aproximativ 5 cadre/s), doar pentru utilizator/admin, **nu pentru copii**. Pe panoul din casă apare indicatorul „Camera e privită de pe: …”, iar vizualizarea se notează în jurnal.
+- **Mod accesibil** (`/app/m/accessible.html`), **fără microfon**: butoane mari pe teme (Casa, Medicamente, Cont). Răspunsurile sunt citite cu voce de telefon (`speechSynthesis`, `ro-RO`) sau de TalkBack/VoiceOver. Acțiuni: rezumat, temperatură, vreme azi/mâine, lumină, termostat ±1°, alarme, cine e la ușă, notițe, medicamentele de azi, „Am luat pastila”, PIN, SOS.
+- **„Ce medicament țin în mână?”:** telefonul face o poză codului de bare cu aplicația lui de cameră. Pi-ul citește codul cu OpenCV ([`edgeguard/barcode.py`](edgeguard/barcode.py)), în memorie, fără să salveze poza, și spune ce medicament este și dacă e ora lui. Codul se asociază o dată, din formularul medicamentului („Fă o poză”) sau direct din modul accesibil.
+- **SOS:** butonul roșu (apăsare de 2 s, cu 5 s pentru anulare) pornește pe panou o alarmă critică `sos`.
+- **Alerte pe telefon:** alertele noi sunt citite cu voce și au vibrații diferite: gaz (lung, continuu), critic, avertisment, medicamente, SOS. Pagina trebuie să fie deschisă; alertele nu ajung cu ecranul stins sau în fundal.
+- API nou: `POST /api/devices/pair-code` (admin), `POST /api/pair`, `GET|PATCH|DELETE /api/devices[/{id}]` (admin), `GET|PUT /api/device/self`, `POST /api/sos`, `GET /api/meds/match?code=`, `POST /api/meds/barcode` (corp = poza JPEG).
 
 > Releul D6 este folosit pentru încuietoare. Termostatul calculează cererea de încălzire/răcire (`home.thermostat.demand`), dar până la conectarea unui al doilea releu sau a unei prize smart nu comandă un element fizic.
 

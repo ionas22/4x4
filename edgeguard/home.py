@@ -491,7 +491,14 @@ class HomeController:
             try:
                 if self.hub.sensors.get("pir"):
                     self._pir_seen_since_sample = True
-                expired = bool(self.hub.access and self.hub.access.expire_if_needed())
+                expired = bool(self.hub.access and self.hub.access.kiosk.expire_if_needed())
+                if self.hub.devices is not None:
+                    expired = self.hub.devices.expire_all() or expired
+                # Indicatorul „camera e privită" dispare după 15s fără cereri
+                viewers = self.hub.active_camera_viewers()
+                if viewers != getattr(self, "_last_viewers", []):
+                    self._last_viewers = viewers
+                    expired = True
                 before = self.thermo_demand
                 self.evaluate_thermostat()
                 fired = await self.check_comfort()

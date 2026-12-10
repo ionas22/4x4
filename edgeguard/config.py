@@ -96,8 +96,18 @@ CONTROL_PREFIX_PATHS: tuple[str, ...] = (
     "/api/access",
     "/api/persons",
     "/api/meds",
+    "/api/devices",
+    "/api/device/",
+    "/api/sos",
     "/app",
 )
+
+# Aplicația pentru telefon (HTTP pe rețeaua de acasă, fără certificat; doar telefoane asociate prin QR).
+# Oprită = comportamentul vechi: rutele panoului acceptă exclusiv localhost.
+MOBILE_ENABLED = os.environ.get("EDGE_MOBILE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+DEVICE_COOKIE = "eg_device"
+# Rețeaua izolată a Arduino-ului (AP wlan0) nu are acces la aplicația de telefon.
+AP_SUBNET_PREFIX = "192.168.4."
 
 # Profil unic de reguli (panoul nu mai expune Senior/Copil/Îngrijitor). Gol = profilul rămâne cel salvat.
 FIXED_PROFILE = os.environ.get("EDGE_FIXED_PROFILE", "senior").strip()

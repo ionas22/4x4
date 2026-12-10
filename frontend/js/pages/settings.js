@@ -1,10 +1,10 @@
 // Setări (admin): cartele RFID (protejate de cod), cameră/afișaj, senzor gaz și starea sistemului.
-import { api } from '../api.js';
+import { api, live } from '../api.js';
 import { lockNow } from '../access.js';
 import { icon } from '../icons.js';
 import { osk } from '../keyboard.js';
 import { homeSettings } from '../settings-store.js';
-import { $, confirmModal, esc, guard, relTime, selectHtml, switchHtml, toast } from '../ui.js';
+import { $, confirmModal, esc, guard, openModal, relTime, selectHtml, switchHtml, toast } from '../ui.js';
 
 const TIMEZONES = ['Europe/Bucharest', 'Europe/Chisinau', 'Europe/London', 'Europe/Berlin', 'Europe/Rome', 'Europe/Madrid', 'UTC'];
 const ROLE_LEVEL = { senior: 'user', caregiver: 'admin', parent: 'admin' };
@@ -18,6 +18,7 @@ export default {
       <div class="page-scroll"><div class="grid-2" style="align-items:start">
         <div class="stack">
           <div class="card" id="s-access"></div>
+          <div class="card" id="s-phones"></div>
           <div class="card" id="s-room"></div>
         </div>
         <div class="stack">
@@ -45,6 +46,60 @@ export default {
         ${acc.setup_mode ? `<div class="notice warn" style="margin-top:10px">${icon('alert')}<div>Mod configurare: nu există încă nicio cartelă de administrator, deci panoul este deschis complet.</div></div>` : ''}
         <div class="setting-row" style="margin-top:4px"><div class="label"><div class="t">Mod activ</div><div class="d">${esc(acc.session?.label || '—')} · blocare automată după ${Math.round((acc.idle_timeout_sec || 300) / 60)} min</div></div>
           <span class="role-pill ${acc.level === 'admin' ? 'admin' : 'user'}">${acc.setup_mode ? 'Configurare' : acc.level === 'admin' ? 'Administrator' : 'Utilizator'}</span></div>`;
+    }
+
+    // ------------------------------------------------------------ telefoane
+    let phones = null;
+    let phonesErr = '';
+    async function loadPhones() {
+      try { phones = await api.get('/api/devices'); phonesErr = ''; } catch (e) { phonesErr = e.message; }
+      renderPhones();
+    }
+    function renderPhones() {
+      const el = $('#s-phones', root);
+      if (!phones) { el.innerHTML = `<div class="card-head"><h2>Telefoane</h2></div><div class="tiny muted">${esc(phonesErr || 'Se încarcă…')}</div>`; return; }
+      const list = phones.devices || [];
+      el.innerHTML = `
+        <div class="card-head"><h2>${icon('phone', 'style="width:16px;height:16px"')}Telefoane</h2>
+          ${phones.mobile_enabled ? `<button class="btn sm primary" data-a="pair">${icon('qr')}Asociază</button>` : ''}</div>
+        ${phones.mobile_enabled ? '' : `<div class="notice">${icon('info')}<div>Aplicația pentru telefon este oprită. Se pornește cu <b>EDGE_MOBILE_ENABLED=true</b> în <b>/opt/edge_guard/.env</b> și repornirea serviciului edge-core.</div></div>`}
+        ${list.length ? list.map((d) => `<div class="card-row" style="margin-top:6px">
+            <span style="width:18px;height:18px;color:var(--muted)">${icon(d.mode === 'accessible' ? 'speaker' : 'phone')}</span>
+            <div class="grow"><div class="small strong ellipsis">${esc(d.name)}</div>
+              <div class="tiny muted">${d.mode === 'accessible' ? 'Mod accesibil' : 'Mod normal'} · văzut ${esc(d.last_seen_at ? relTime(d.last_seen_at) : 'niciodată')}</div></div>
+            <button class="btn sm ghost" data-mode="${d.id}" data-to="${d.mode === 'accessible' ? 'normal' : 'accessible'}">${d.mode === 'accessible' ? 'Normal' : 'Accesibil'}</button>
+            <button class="icon-btn" data-revoke="${d.id}" data-label="${esc(d.name)}" title="Dezasociază">${icon('trash')}</button></div>`).join('')
+          : `<div class="tiny muted" style="margin-top:4px">Niciun telefon asociat. Pe telefon vezi panoul și camera live; pentru nevăzători există modul accesibil, cu voce.</div>`}`;
+    }
+
+    function pairModal() {
+      openModal(`<h3>Asociază un telefon</h3><div class="small muted">Se generează codul…</div>`, async (m, close) => {
+        let info;
+        try { info = await api.post('/api/devices/pair-code'); } catch (e) { toast(e.message, 'error'); close(); return; }
+        const until = Date.now() + info.expires_in * 1000;
+        m.innerHTML = `
+          <h3>Asociază un telefon</h3>
+          <div class="col" style="align-items:center;gap:10px">
+            <div class="qr-box">${info.qr_svg}</div>
+            <div class="small muted" style="line-height:1.5;text-align:center">Scanează codul cu camera telefonului (telefonul trebuie să fie pe Wi-Fi-ul de acasă).<br>Codul expiră în <b id="pq-left">5:00</b> și merge o singură dată.</div>
+          </div>
+          <div class="tiny muted">Adresa: ${esc(info.base_url)}</div>
+          <div class="foot"><button class="btn ghost" data-a="close">Închide</button></div>`;
+        const timer = setInterval(() => {
+          const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+          const el = $('#pq-left', m);
+          if (!el) { clearInterval(timer); return; }
+          el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+          if (!left) { clearInterval(timer); el.textContent = 'expirat'; }
+        }, 1000);
+        const startMax = (state?.events || []).reduce((mx, e) => Math.max(mx, e.id), 0);
+        const unsub = live.subscribe((st) => {
+          if (!document.body.contains(m)) { unsub(); clearInterval(timer); return; }
+          const paired = (st?.events || []).find((e) => e.id > startMax && e.rule === 'device_paired');
+          if (paired) { unsub(); clearInterval(timer); close(); toast(paired.message, 'ok'); loadPhones(); }
+        });
+        m.addEventListener('click', (e) => { if (e.target.closest('[data-a="close"]')) { unsub(); clearInterval(timer); close(); } });
+      });
     }
 
     async function renderRoom() {
@@ -88,6 +143,18 @@ export default {
     }
 
     root.addEventListener('click', async (e) => {
+      try {
+        const rv = e.target.closest('[data-revoke]');
+        if (rv && await confirmModal('Dezasociezi telefonul?', `„${rv.dataset.label}” nu va mai putea deschide panoul. Pentru a-l folosi din nou trebuie asociat iar.`, 'Dezasociază', true)) {
+          await guard(api.del(`/api/devices/${rv.dataset.revoke}`), 'Telefon dezasociat');
+          loadPhones();
+        }
+        const md = e.target.closest('[data-mode]');
+        if (md) {
+          await guard(api.patch(`/api/devices/${md.dataset.mode}`, { mode: md.dataset.to }), md.dataset.to === 'accessible' ? 'Mod accesibil activat' : 'Mod normal activat');
+          loadPhones();
+        }
+      } catch { /* toast afișat */ }
       const a = e.target.closest('[data-a]')?.dataset.a;
       if (!a || !state) return;
       try {
@@ -105,6 +172,7 @@ export default {
           await guard(homeSettings.save((st) => { st.room_name = name; }), 'Nume salvat');
         }
         if (a === 'osk') { osk.enabled = !osk.enabled; renderRoom(); }
+        if (a === 'pair') pairModal();
       } catch { /* toast afișat */ }
     });
     root.addEventListener('change', async (e) => {
@@ -115,6 +183,7 @@ export default {
     });
 
     renderRoom();
+    loadPhones();
     return {
       update(s) {
         state = s;

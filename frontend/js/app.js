@@ -1,10 +1,10 @@
 // Punct de intrare: scalare scenă, bară laterală, router pe hash, banner alarmă, notificări live.
 import { api, live } from './api.js';
-import { can, canMeds, currentAccess, initActivityPing, LEVEL_NAMES, lockNow, MEDS_LOCKED_MSG, openUnlock } from './access.js';
+import { can, canMeds, currentAccess, initActivityPing, isDevice, LEVEL_NAMES, lockNow, MEDS_LOCKED_MSG, openUnlock } from './access.js';
 import { icon } from './icons.js';
 import { osk } from './keyboard.js';
 import { homeSettings } from './settings-store.js';
-import { $, esc, guard, openModal, ruleLabel, setTimezone, toast } from './ui.js';
+import { $, confirmModal, esc, guard, openModal, ruleLabel, setTimezone, toast } from './ui.js';
 
 import dashboard from './pages/dashboard.js';
 import climate from './pages/climate.js';
@@ -14,11 +14,13 @@ import notes from './pages/notes.js';
 import settings from './pages/settings.js';
 import cards from './pages/cards.js';
 import senior from './pages/senior.js';
+import camera from './pages/camera.js';
 
-const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards, medicamente: senior };
-// [id, pictogramă, etichetă, nivel minim]
+const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alerts, notite: notes, setari: settings, cartele: cards, medicamente: senior, camera };
+// [id, pictogramă, etichetă, nivel minim, doar pe telefon]
 const NAV = [
   ['acasa', 'home', 'Acasă', 'guest'],
+  ['camera', 'camera', 'Cameră', 'camera', true],
   ['medicamente', 'pill', 'Medicamente', 'meds'],
   ['climat', 'thermo', 'Climat', 'user'],
   ['vreme', 'cloud', 'Vreme', 'user'],
@@ -30,6 +32,11 @@ const PAGE_LEVEL = { ...Object.fromEntries(NAV.map(([id, , , lvl]) => [id, lvl])
 // Sub-pagini evidențiate în bara laterală sub pagina părinte
 const NAV_PARENT = { cartele: 'setari' };
 
+// Telefon: panoul deschis din rețea (kiosk-ul folosește http://localhost) sau ecranul e îngust.
+const REMOTE = !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const MOBILE = REMOTE || window.innerWidth <= 700;
+document.body.classList.toggle('mobile', MOBILE);
+
 const stage = $('#stage');
 const pageEl = $('#page');
 const sidebar = $('#sidebar');
@@ -38,6 +45,7 @@ let currentId = null;
 
 // ------------------------------------------------------------ Scalare 5:3
 function fit() {
+  if (MOBILE) { stage.style.transform = 'none'; return; }
   const W = 1000, H = 600;
   const s = Math.min(window.innerWidth / W, window.innerHeight / H);
   stage.style.transform = `scale(${s})`;
@@ -52,7 +60,7 @@ function renderSidebar() {
   sidebar.innerHTML = `
     <button class="avatar" id="sb-avatar"></button>
     <div class="avatar-name" id="sb-name"></div>
-    <nav class="nav">${NAV.map(([id, ic, label]) => `
+    <nav class="nav">${NAV.filter((n) => MOBILE || !n[4]).map(([id, ic, label]) => `
       <a href="#/${id}" data-id="${id}" title="${label}" aria-label="${label}">${icon(ic)}<span class="badge hidden"></span><span class="nav-lock hidden">${icon('lock')}</span></a>`).join('')}
     </nav>
     <div class="nav-spacer"></div>
@@ -82,6 +90,35 @@ function renderSidebar() {
     toast(osk.enabled ? 'Tastatura pe ecran este activă' : 'Tastatura pe ecran este oprită', 'info', 2000);
   });
   updateOskButton();
+  if (MOBILE) renderMobileTop();
+}
+
+// ------------------------------------------------- Bara de sus pe telefon
+function renderMobileTop() {
+  const top = document.createElement('header');
+  top.className = 'mtop';
+  top.innerHTML = `
+    <div class="mtop-title"><b>EdgeGuard</b><span id="mt-room" class="tiny muted"></span></div>
+    <button class="mtop-btn" id="mt-alarm" aria-label="Alarmă">${icon('shield')}</button>
+    <button class="mtop-btn sos" id="mt-sos" aria-label="SOS — cere ajutor">SOS</button>
+    <button class="avatar" id="mt-avatar" aria-label="Contul meu"></button>`;
+  stage.prepend(top);
+  $('#mt-alarm').onclick = () => $('#sb-alarm').click();
+  $('#mt-avatar').onclick = openSessionMenu;
+  $('#mt-sos').onclick = sendSos;
+}
+
+async function sendSos() {
+  if (await confirmModal('Trimit SOS?', 'Pe panoul din casă pornește o alarmă critică și se anunță că ai cerut ajutor.', 'Trimite SOS', true)) {
+    await guard(api.post('/api/sos'), 'SOS trimis — panoul a pornit alarma');
+  }
+}
+
+async function setDeviceMode(mode) {
+  try {
+    await api.put('/api/device/self', { mode });
+    if (mode === 'accessible') location.href = '/app/m/accessible.html';
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 function updateOskButton() {
@@ -97,6 +134,7 @@ function denyPage(id, title = id) {
 
 function openSessionMenu() {
   const acc = currentAccess();
+  if (isDevice()) { openDeviceMenu(acc); return; }
   if (!acc.session && !acc.setup_mode) { openUnlock('user', 'Deblochează panoul pentru acces la toate funcțiile tale.'); return; }
   const mins = acc.expires_in_sec != null ? Math.ceil(acc.expires_in_sec / 60) : null;
   openModal(`
@@ -118,6 +156,32 @@ function openSessionMenu() {
   });
 }
 
+/** Meniul telefonului: cine e conectat, intrare cu PIN, mod accesibil, ieșire. */
+function openDeviceMenu(acc) {
+  const mins = acc.expires_in_sec != null ? Math.ceil(acc.expires_in_sec / 60) : null;
+  openModal(`
+    <h3>${icon('phone', 'style="width:18px;height:18px;vertical-align:-3px"')} ${esc(acc.device?.name || 'Telefon')}</h3>
+    <div class="small muted" style="line-height:1.5">${acc.session
+      ? `Conectat ca <b style="color:#fff">${esc(acc.session.label)}</b> · ${esc(LEVEL_NAMES[acc.level])}${mins != null ? ` · ieșire automată în ${mins} min fără activitate` : ''}.`
+      : 'Neconectat: vezi doar ecranul principal. Intră cu PIN-ul tău pentru cameră, climat, notițe și celelalte.'}</div>
+    <div class="col" style="gap:8px">
+      ${acc.session ? '' : `<button class="btn primary big" data-a="pin">${icon('unlock')}Intră cu PIN-ul</button>`}
+      <button class="btn big" data-a="voice">${icon('speaker')}Mod accesibil (pentru nevăzători)</button>
+      ${acc.session ? `<button class="btn accent big" data-a="lock">${icon('lock')}Ieși din cont</button>` : ''}
+    </div>
+    <div class="tiny muted">Pe acest telefon intri doar tu; panoul din casă rămâne cum era.</div>
+    <div class="foot"><button class="btn ghost" data-a="close">Închide</button></div>`, (m, close) => {
+    m.addEventListener('click', (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (!a) return;
+      close();
+      if (a === 'pin') openUnlock('user', 'Introdu PIN-ul tău personal (sau codul de admin).');
+      if (a === 'lock') lockNow();
+      if (a === 'voice') setDeviceMode('accessible');
+    });
+  });
+}
+
 function updateSidebar(s) {
   const acc = s?.access || currentAccess();
   const avatar = $('#sb-avatar');
@@ -126,8 +190,18 @@ function updateSidebar(s) {
   avatar.innerHTML = acc.session ? esc(label.trim()[0]?.toUpperCase() || '?') : icon(acc.setup_mode ? 'settings' : 'lock');
   $('#sb-name').textContent = label.length > 11 ? `${label.slice(0, 10)}…` : label;
   sidebar.querySelectorAll('.nav a').forEach((a) => {
-    a.querySelector('.nav-lock').classList.toggle('hidden', can(PAGE_LEVEL[a.dataset.id]));
+    const ok = can(PAGE_LEVEL[a.dataset.id]);
+    a.querySelector('.nav-lock').classList.toggle('hidden', ok);
+    // Pe telefon ascundem paginile la care nu ai acces (bara de jos are loc puțin).
+    a.classList.toggle('denied', !ok);
   });
+  if (MOBILE) {
+    const mAvatar = $('#mt-avatar');
+    mAvatar.className = avatar.className;
+    mAvatar.innerHTML = avatar.innerHTML;
+    $('#mt-room').textContent = acc.session ? `· ${acc.session.label}` : '· neconectat';
+    $('#mt-alarm').className = `mtop-btn ${s?.alarm?.active ? (s.alarm.level === 'critical' ? 'on' : 'warn') : 'ok'}`;
+  }
 
   const unread = (s?.events || []).filter((e) => !e.acknowledged).length;
   const notesInfo = s?.home?.notes;
@@ -184,6 +258,8 @@ function handleState(s) {
   // Vârstnicul care intră cu PIN-ul lui ajunge direct la medicamentele lui.
   const sess = s?.access?.session;
   const sessionKey = sess ? `${sess.via}:${sess.person_id ?? sess.uid ?? sess.label}` : null;
+  // Telefonul în mod accesibil folosește pagina cu butoane mari și voce.
+  if (s?.access?.device?.mode === 'accessible') { location.replace('/app/m/accessible.html'); return; }
   if (sessionKey !== lastSessionKey) {
     lastSessionKey = sessionKey;
     if (s?.access?.meds_access === 'senior' && currentId !== 'medicamente') location.hash = '#/medicamente';
@@ -216,9 +292,25 @@ function handleState(s) {
   }
 
   // Dacă sesiunea a expirat pe o pagină restricționată, revenim pe pagina principală.
-  if (currentId && !can(PAGE_LEVEL[currentId])) {
+  // (doar cu o stare reală; la deschiderea conexiunii starea e încă goală)
+  if (s && currentId && !can(PAGE_LEVEL[currentId])) {
     location.hash = '#/acasa';
     toast('Panoul este în modul dashboard — pagina necesită o cartelă', 'info');
+  }
+
+  // Pe panoul din casă: semn vizibil când cineva privește camera de pe telefon.
+  if (!isDevice()) {
+    const viewers = s?.camera_viewers || [];
+    let pill = $('#cam-viewers');
+    if (viewers.length) {
+      if (!pill) {
+        pill = document.createElement('div');
+        pill.id = 'cam-viewers';
+        pill.className = 'cam-viewers';
+        stage.appendChild(pill);
+      }
+      pill.innerHTML = `${icon('eye')}<span>Camera e privită de pe: ${esc(viewers.join(', '))}</span>`;
+    } else pill?.remove();
   }
 
   const events = s?.events || [];
@@ -244,6 +336,13 @@ function handleState(s) {
 }
 
 // ---------------------------------------------------------------- Pornire
+// Un telefon neasociat ajunge la pagina de asociere.
+if (REMOTE) {
+  fetch('/api/device/self', { cache: 'no-store' }).then((r) => {
+    if (r.status === 401) location.replace('/app/m/');
+  }).catch(() => {});
+}
+if (MOBILE) osk.enabled = false;
 renderSidebar();
 initActivityPing(stage);
 osk.init($('#osk'), stage);

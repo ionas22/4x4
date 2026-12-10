@@ -129,7 +129,7 @@ export default {
     cam.onerror = () => { camOk = false; cam.classList.remove('ready'); $('#d-live', root).classList.remove('on'); $('#d-live span', root).textContent = 'Cameră offline'; };
     const refreshCam = () => {
       // Camera live este vizibilă doar după deblocarea cu cartelă (nu în modul dashboard).
-      if (!can('user')) {
+      if (!can('camera')) {
         camOk = false;
         cam.removeAttribute('src');
         cam.classList.remove('ready');

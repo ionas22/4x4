@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ro">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f1014" />
+  <title>EdgeGuard · Mod accesibil</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon-192.png" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="stylesheet" href="m.css" />
+  <link rel="stylesheet" href="accessible.css" />
+</head>
+<body>
+  <!-- Prima atingere pornește sunetul (browserele nu lasă paginile să vorbească fără o atingere). -->
+  <button id="start" class="start">
+    <span class="ico big" aria-hidden="true" data-icon="speaker"></span>
+    <span>Atinge oriunde pentru a porni<small>EdgeGuard · mod accesibil, cu voce</small></span>
+  </button>
+
+  <main id="app" hidden>
+    <header class="top">
+      <div>
+        <h1>EdgeGuard</h1>
+        <p id="who">Neconectat</p>
+      </div>
+      <span id="conn" class="conn" role="img" aria-label="Fără legătură cu panoul"></span>
+    </header>
+
+    <div id="say" class="say" role="status">Atinge un buton; răspunsul este citit cu voce.</div>
+
+    <section aria-labelledby="h-home">
+      <h2 id="h-home">Casa</h2>
+      <div class="grid">
+        <button class="btn" data-act="summary"><span class="ico" aria-hidden="true" data-icon="sun"></span>Ce e nou</button>
+        <button class="btn" data-act="indoor"><span class="ico" aria-hidden="true" data-icon="thermo"></span>Temperatura în casă</button>
+        <button class="btn" data-act="weather"><span class="ico" aria-hidden="true" data-icon="cloud"></span>Vremea afară</button>
+        <button class="btn" data-act="weather_tomorrow"><span class="ico" aria-hidden="true" data-icon="calendar"></span>Vremea mâine</button>
+        <button class="btn" data-act="lights_toggle" id="lights-btn"><span class="ico" aria-hidden="true" data-icon="sun"></span><span id="lights-label">Lumina</span></button>
+        <button class="btn" data-act="presence"><span class="ico" aria-hidden="true" data-icon="door"></span>Cine e la ușă</button>
+        <button class="btn" data-act="warmer"><span class="ico" aria-hidden="true" data-icon="flame"></span>Mai cald</button>
+        <button class="btn" data-act="cooler"><span class="ico" aria-hidden="true" data-icon="snow"></span>Mai răcoare</button>
+        <button class="btn" data-act="alarms"><span class="ico" aria-hidden="true" data-icon="bell"></span>Sunt alarme?</button>
+        <button class="btn" data-act="alarm_ack"><span class="ico" aria-hidden="true" data-icon="shield"></span>Oprește alarma</button>
+        <button class="btn" data-act="time"><span class="ico" aria-hidden="true" data-icon="clock"></span>Ora și data</button>
+        <button class="btn" data-act="notes_read"><span class="ico" aria-hidden="true" data-icon="notes"></span>Ce am de făcut</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="h-meds">
+      <h2 id="h-meds">Medicamente</h2>
+      <div class="grid">
+        <button class="btn" data-act="meds_list"><span class="ico" aria-hidden="true" data-icon="pill"></span>Medicamentele de azi</button>
+        <button class="btn" data-act="meds_taken"><span class="ico" aria-hidden="true" data-icon="check"></span>Am luat pastila</button>
+        <button class="btn wide" data-act="meds_scan"><span class="ico" aria-hidden="true" data-icon="camera"></span>Ce medicament țin în mână<small>Fă o poză codului de bare de pe cutie</small></button>
+      </div>
+    </section>
+
+    <section aria-labelledby="h-acc">
+      <h2 id="h-acc">Cont și setări</h2>
+      <div class="grid">
+        <button class="btn" data-act="pin" id="pin-btn"><span class="ico" aria-hidden="true" data-icon="unlock"></span><span id="pin-label">Intră cu PIN-ul</span></button>
+        <button class="btn" data-act="repeat"><span class="ico" aria-hidden="true" data-icon="refresh"></span>Repetă</button>
+        <button class="btn" data-act="voice_mode" id="voice-mode" aria-pressed="false"><span class="ico" aria-hidden="true" data-icon="speaker"></span><span id="voice-mode-label">Citește aplicația</span></button>
+        <button class="btn" data-act="normal_mode"><span class="ico" aria-hidden="true" data-icon="phone"></span>Mod normal (ecranul complet)</button>
+      </div>
+    </section>
+
+    <button id="sos" class="sos" aria-describedby="sos-hint">SOS</button>
+    <p id="sos-hint" class="muted center">Ține apăsat 2 secunde. Ai 5 secunde să anulezi.</p>
+  </main>
+
+  <dialog id="pin-dlg" aria-labelledby="pin-title">
+    <h2 id="pin-title">Introdu PIN-ul</h2>
+    <div id="pin-dots" class="pin-dots" role="status" aria-live="polite">0 cifre</div>
+    <div class="pad">
+      <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+      <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+      <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+      <button data-k="del" aria-label="Șterge ultima cifră">⌫</button><button data-k="0">0</button><button data-k="ok" class="ok" aria-label="Confirmă PIN-ul">OK</button>
+    </div>
+    <button class="btn" data-k="close">Închide</button>
+  </dialog>
+
+  <dialog id="assign-dlg" aria-labelledby="assign-title">
+    <h2 id="assign-title">Ce medicament este?</h2>
+    <p>Alege-l din listă și îl voi recunoaște data viitoare.</p>
+    <div id="assign-list" class="grid one"></div>
+  </dialog>
+
+  <script type="module" src="accessible.js"></script>
+</body>
+</html>

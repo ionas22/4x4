@@ -229,6 +229,9 @@ class MedicationIn(BaseModel):
     times: list[str] = Field(..., min_length=1, max_length=8)
     # Doar pentru administrator, când sunt mai mulți vârstnici; vârstnicul își adaugă mereu pentru el.
     person_id: int | None = None
+    # Codul de bare de pe cutie (scanat cu camera telefonului), pentru „Ce medicament țin în mână?"
+    # Gol = șterge codul existent; lipsă = neschimbat.
+    barcode: str | None = Field(default=None, max_length=64, pattern=r"^([0-9A-Za-z\-]{4,64})?$")
 
     @field_validator("times")
     @classmethod
@@ -237,3 +240,22 @@ class MedicationIn(BaseModel):
             if not re.match(_HHMM, t):
                 raise ValueError(f"Oră invalidă: {t} (format HH:MM)")
         return sorted(set(v))
+
+
+# =============================================================================
+# Telefoane asociate
+# =============================================================================
+
+
+class DevicePairIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(..., min_length=10, max_length=64)
+    name: str = Field(..., min_length=1, max_length=40)
+    mode: Literal["normal", "accessible"] = "normal"
+
+
+class DeviceModeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["normal", "accessible"]

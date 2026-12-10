@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -15,6 +17,9 @@ from fastapi.staticfiles import StaticFiles
 from edgeguard.config import (
     CONTROL_EXACT_PATHS,
     CONTROL_PREFIX_PATHS,
+    DEVICE_COOKIE,
+    AP_SUBNET_PREFIX,
+    MOBILE_ENABLED,
     FIXED_PROFILE,
     FRONTEND_DIR,
     VISION_LATEST_FRAME_ENDPOINT,
@@ -30,6 +35,8 @@ from edgeguard.models import (
     DemoModeUpdateIn,
     HomeSettingsIn,
     LightsIn,
+    DeviceModeIn,
+    DevicePairIn,
     MedicationIn,
     NoteCreateIn,
     NoteUpdateIn,
@@ -47,7 +54,8 @@ from edgeguard.models import (
     VisionIn,
     VisionOut,
 )
-from edgeguard.access import LEVEL_LABELS, PERSON_ROLES, PanelAccess, has_level, required_level
+from edgeguard.access import LEVEL_LABELS, PERSON_ROLES, AccessRouter, PanelAccess, has_level, required_level
+from edgeguard.devices import DEVICE_MODES, DeviceRegistry
 from edgeguard.home import HomeController, normalize_iso_utc
 from edgeguard.rules import EdgeGuardHub
 from edgeguard.store import SQLiteStore
@@ -60,8 +68,12 @@ store = SQLiteStore()
 hub = EdgeGuardHub(store)
 home = HomeController(hub, store)
 hub.home = home
-access = PanelAccess(store)
+kiosk_access = PanelAccess(store)
+# `access` urmează sesiunea ecranului care face cererea: kiosk-ul sau un telefon asociat.
+access = AccessRouter(kiosk_access)
 hub.access = access
+devices = DeviceRegistry(store, kiosk_access)
+hub.devices = devices
 stop_bg_event = asyncio.Event()
 
 
@@ -109,10 +121,46 @@ app = FastAPI(title="EdgeGuard Core Hub", version="2.0.0", lifespan=lifespan)
 # =============================================================================
 
 
+# Rute publice pentru telefoanele din rețeaua de acasă (fără date: paginile statice și asocierea)
+MOBILE_PUBLIC_EXACT = frozenset({"/api/pair"})
+
+
+def _is_phone_host(client_host: str | None) -> bool:
+    """Telefon posibil: aplicația mobilă pornită, client din rețeaua de acasă (nu localhost, nu AP-ul Arduino)."""
+    return (
+        MOBILE_ENABLED
+        and bool(client_host)
+        and not is_loopback_ip(client_host)
+        and not str(client_host).startswith(AP_SUBNET_PREFIX)
+    )
+
+
+def _is_mobile_request(request: Request) -> bool:
+    return _is_phone_host(request.client.host if request.client else None)
+
+
 @app.middleware("http")
 async def strict_ip_and_key_middleware(request: Request, call_next):
     path = request.url.path
     client_host = request.client.host if request.client else None
+
+    # 0. Telefoane asociate (rețeaua de acasă), recunoscute după cookie-ul primit la asocierea prin QR.
+    device_access: PanelAccess | None = None
+    if _is_phone_host(client_host):
+        if path in MOBILE_PUBLIC_EXACT or (request.method == "GET" and (path == "/app" or path.startswith("/app/"))):
+            response = await call_next(request)
+            if path.startswith("/app"):
+                response.headers["Cache-Control"] = "no-cache"
+            return response
+        if path in CONTROL_EXACT_PATHS or path.startswith(CONTROL_PREFIX_PATHS):
+            device_access = await devices.resolve(request.cookies.get(DEVICE_COOKIE))
+            if device_access is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Telefon neasociat. Scanează codul QR din panou.", "pair_required": True},
+                )
+            with access.use(device_access):
+                return await _control_request(request, call_next, path)
 
     # 1. Rutele de control și GET / acceptă exclusiv 127.0.0.1 / ::1
     if path in CONTROL_EXACT_PATHS or path.startswith(CONTROL_PREFIX_PATHS):
@@ -121,34 +169,7 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
                 status_code=403,
                 content={"detail": "Acces interzis: ruta acceptă exclusiv localhost (127.0.0.1/::1)."},
             )
-        # Nivel de acces al panoului (mod dashboard / utilizator / admin, deblocat cu RFID)
-        needed = required_level(request.method, path)
-        current = access.effective_level()
-        if not has_level(current, needed):
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "detail": f"Acces restricționat: necesită cartelă de {LEVEL_LABELS[needed].lower()}.",
-                    "required_level": needed,
-                    "level": current,
-                },
-            )
-        # Configurarea cartelelor cere, în plus, codul de admin introdus recent.
-        if (
-            path.startswith("/api/rfid/") or (path.startswith("/api/persons") and request.method != "GET")
-        ) and not access.rfid_config_open():
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "Configurarea cartelelor necesită codul de admin.", "code_required": True},
-            )
-        if request.method != "GET" and current != "guest":
-            access.touch()
-        response = await call_next(request)
-        if path.startswith("/app"):
-            # Kiosk-ul trebuie să preia imediat fișierele noi după un deploy (revalidare ETag).
-            response.headers["Cache-Control"] = "no-cache"
-        return response
-
+        return await _control_request(request, call_next, path)
     # 2. /api/telemetry acceptă exclusiv 192.168.4.x sau 127.0.0.1 + X-API-Key
     if path == "/api/telemetry":
         if not is_telemetry_ip_allowed(client_host):
@@ -178,6 +199,40 @@ async def strict_ip_and_key_middleware(request: Request, call_next):
         return await call_next(request)
 
     return await call_next(request)
+
+
+async def _control_request(request: Request, call_next, path: str):
+    """Verificările de nivel pentru rutele de control (kiosk sau telefon, după `access.current`)."""
+    # Nivel de acces al panoului (mod dashboard / utilizator / admin, deblocat cu RFID)
+    needed = required_level(request.method, path)
+    # Camera live: copiii intrați cu PIN nu au acces (pe niciun ecran).
+    if path == "/api/vision/frame" and has_level(access.effective_level(), needed) and not access.camera_allowed():
+        return JSONResponse(status_code=403, content={"detail": "Camera live nu este disponibilă pentru acest profil."})
+    current = access.effective_level()
+    if not has_level(current, needed):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": f"Acces restricționat: necesită cartelă de {LEVEL_LABELS[needed].lower()}.",
+                "required_level": needed,
+                "level": current,
+            },
+        )
+    # Configurarea cartelelor cere, în plus, codul de admin introdus recent.
+    if (
+        path.startswith("/api/rfid/") or (path.startswith("/api/persons") and request.method != "GET")
+    ) and not access.rfid_config_open():
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Configurarea cartelelor necesită codul de admin.", "code_required": True},
+        )
+    if request.method != "GET" and current != "guest":
+        access.touch()
+    response = await call_next(request)
+    if path.startswith("/app"):
+        # Kiosk-ul trebuie să preia imediat fișierele noi după un deploy (revalidare ETag).
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # =============================================================================
@@ -317,6 +372,8 @@ async def post_rfid_delete(body: RfidCardDeleteIn) -> dict[str, Any]:
 @app.get("/api/vision/frame")
 async def get_vision_frame() -> Response:
     """Proxy local RAM-only către http://127.0.0.1:8001/latest.jpg (timeout 1.5s, zero disc)."""
+    if access.is_device:
+        await hub.note_camera_viewer(access.device["name"], access.session or {})
     timeout = httpx.Timeout(1.5)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -358,14 +415,21 @@ async def post_vision_snapshot() -> Any:
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     client_host = websocket.client.host if websocket.client else None
+    device_access: PanelAccess | None = None
     if not is_loopback_ip(client_host):
-        await websocket.close(code=1008, reason="Forbidden: localhost only")
-        return
+        # Telefon asociat din rețeaua de acasă: cookie-ul dispozitivului.
+        if _is_phone_host(client_host):
+            device_access = await devices.resolve(websocket.cookies.get(DEVICE_COOKIE))
+        if device_access is None:
+            await websocket.close(code=1008, reason="Forbidden: localhost only")
+            return
 
     await websocket.accept()
     hub.ws_clients.add(websocket)
+    hub.ws_access[websocket] = device_access
     try:
-        snapshot = await hub.build_ws_snapshot(msg_type="state_snapshot")
+        with access.use(device_access):
+            snapshot = await hub.build_ws_snapshot(msg_type="state_snapshot")
         await websocket.send_json(snapshot)
         while True:
             # Menține conexiunea deschisă; mesajele clientului pot cere re-snapshot
@@ -376,6 +440,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         hub.ws_clients.discard(websocket)
+        hub.ws_access.pop(websocket, None)
 
 
 # =============================================================================
@@ -748,6 +813,8 @@ async def post_med(body: MedicationIn) -> dict[str, Any]:
             else "Alege persoana vârstnică pentru acest medicament.",
         )
     med = await store.create_medication(body.name.strip(), body.dose.strip(), body.notes.strip(), body.times, person_id)
+    if body.barcode:
+        med = await store.update_medication(med["id"], {"barcode": body.barcode}) or med
     await hub.broadcast_state()
     return med
 
@@ -756,7 +823,14 @@ async def post_med(body: MedicationIn) -> dict[str, Any]:
 async def put_med(med_id: int, body: MedicationIn) -> dict[str, Any]:
     await _owned_med(med_id, _meds_scope())
     updated = await store.update_medication(
-        med_id, {"name": body.name.strip(), "dose": body.dose.strip(), "notes": body.notes.strip(), "times": body.times}
+        med_id,
+        {
+            "name": body.name.strip(),
+            "dose": body.dose.strip(),
+            "notes": body.notes.strip(),
+            "times": body.times,
+            **({"barcode": body.barcode or None} if body.barcode is not None else {}),
+        },
     )
     await hub.broadcast_state()
     return updated or {}
@@ -790,3 +864,154 @@ async def post_confirm_now() -> dict[str, Any]:
     doses = await home.meds.confirm_doses(await home.meds.confirmable_doses(person_id), by=_who(), via="panel")
     await hub.broadcast_state()
     return {"ok": True, "confirmed": len(doses)}
+
+
+
+@app.get("/api/meds/match")
+async def get_meds_match(code: str = Query(..., min_length=4, max_length=64)) -> dict[str, Any]:
+    """„Ce medicament țin în mână?": caută codul de bare scanat printre medicamentele vârstnicului."""
+    return await _match_barcode(code, _meds_scope())
+
+
+@app.post("/api/meds/barcode")
+async def post_meds_barcode(request: Request) -> dict[str, Any]:
+    """Poză cu cutia (corpul cererii = imaginea JPEG/PNG): Pi-ul citește codul de bare și caută medicamentul.
+    Poza se procesează în memorie și nu se salvează."""
+    person_id = _meds_scope()
+    from edgeguard import barcode
+
+    if not barcode.available():
+        raise HTTPException(status_code=501, detail="Citirea codurilor de bare nu este disponibilă (lipsește OpenCV).")
+    data = await request.body()
+    if len(data) > barcode.MAX_PHOTO_BYTES:
+        raise HTTPException(status_code=413, detail="Poza este prea mare.")
+    codes = await asyncio.to_thread(barcode.decode_codes, data)
+    if not codes:
+        return {"code": None, "found": False}
+    for code in codes:
+        result = await _match_barcode(code, person_id)
+        if result["found"]:
+            return {"code": code, **result}
+    return {"code": codes[0], "found": False}
+
+
+async def _match_barcode(code: str, person_id: int | None) -> dict[str, Any]:
+    from edgeguard.barcode import normalize_code
+
+    wanted = normalize_code(code)
+    meds = [m for m in await home.meds.active_meds(person_id) if m.get("barcode") and normalize_code(m["barcode"]) == wanted]
+    if not meds:
+        return {"found": False}
+    med = meds[0]
+    today = await home.meds.today_view(person_id)
+    slots = [i for i in today["items"] if i["med_id"] == med["id"]]
+    due_now = [i for i in slots if i["can_confirm"] and i["status"] != "taken"]
+    upcoming = [i for i in slots if i["status"] == "upcoming" and not i["can_confirm"]]
+    return {
+        "found": True,
+        "medication": med,
+        "due_now": bool(due_now),
+        "next_time": upcoming[0]["time"] if upcoming else None,
+        "taken_today": [i["time"] for i in slots if i["status"] == "taken"],
+    }
+
+
+# =============================================================================
+# Aplicația pentru telefon: asociere, gestionarea telefoanelor, SOS
+# =============================================================================
+
+@app.post("/api/devices/pair-code")
+async def post_device_pair_code() -> dict[str, Any]:
+    """Cod QR de asociere (5 minute, o singură folosire). Doar administratorul."""
+    if not MOBILE_ENABLED:
+        raise HTTPException(status_code=409, detail="Aplicația pentru telefon este oprită (EDGE_MOBILE_ENABLED).")
+    import segno
+
+    from edgeguard.devices import primary_ip
+
+    code, ttl = devices.new_pair_code()
+    base = f"http://{primary_ip()}:{os.environ.get('EDGE_PORT', '8000') or '8000'}"
+    url = f"{base}/app/m/pair.html#{code}"
+    return {
+        "url": url,
+        "base_url": base,
+        "expires_in": ttl,
+        "qr_svg": segno.make(url, error="m").svg_inline(scale=5, dark="#111", light="#fff", border=2),
+    }
+
+
+@app.post("/api/pair")
+async def post_pair(body: DevicePairIn, request: Request) -> Any:
+    """Telefonul scanează codul QR: primește cookie-ul dispozitivului (valabil un an)."""
+    if not _is_mobile_request(request):
+        raise HTTPException(status_code=404, detail="Asocierea se face doar de pe un telefon din rețeaua de acasă.")
+    if not devices.consume_pair_code(body.code):
+        raise HTTPException(status_code=403, detail="Cod QR expirat sau deja folosit. Generează altul din panou.")
+    device, token = await devices.pair(body.name.strip(), body.mode)
+    await store.insert_event(
+        rule="device_paired", severity="info", message=f"Telefon asociat: {device['name']}", acknowledged=True
+    )
+    await hub.broadcast_state()
+    response = JSONResponse({"ok": True, "device": device})
+    response.set_cookie(
+        DEVICE_COOKIE, token, max_age=365 * 24 * 3600, httponly=True, secure=False, samesite="strict", path="/"
+    )
+    return response
+
+
+@app.get("/api/devices")
+async def get_devices() -> dict[str, Any]:
+    return {"devices": await store.list_devices(), "mobile_enabled": MOBILE_ENABLED}
+
+
+@app.patch("/api/devices/{device_id}")
+async def patch_device(device_id: int, body: DeviceModeIn) -> dict[str, Any]:
+    await devices.set_mode(device_id, body.mode)
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+@app.delete("/api/devices/{device_id}")
+async def delete_device(device_id: int) -> dict[str, Any]:
+    if not await devices.revoke(device_id):
+        raise HTTPException(status_code=404, detail="Telefonul nu există.")
+    # Conexiunile live deschise ale telefonului se închid imediat.
+    for ws, acc in list(hub.ws_access.items()):
+        if acc is not None and (acc.device or {}).get("id") == device_id:
+            hub.ws_clients.discard(ws)
+            hub.ws_access.pop(ws, None)
+            with contextlib.suppress(Exception):
+                await ws.close(code=1008, reason="Telefon dezasociat")
+    await store.insert_event(rule="device_revoked", severity="info", message="Telefon dezasociat.", acknowledged=True)
+    await hub.broadcast_state()
+    return {"ok": True}
+
+
+@app.get("/api/device/self")
+async def get_device_self() -> dict[str, Any]:
+    return {"device": access.device, "modes": list(DEVICE_MODES)}
+
+
+@app.put("/api/device/self")
+async def put_device_self(body: DeviceModeIn) -> dict[str, Any]:
+    """Telefonul își alege singur modul: normal sau accesibil (comenzi vocale)."""
+    if not access.is_device:
+        raise HTTPException(status_code=409, detail="Disponibil doar pe un telefon asociat.")
+    await devices.set_mode(access.device["id"], body.mode)
+    return {"ok": True, "mode": body.mode}
+
+
+@app.post("/api/sos")
+async def post_sos() -> dict[str, Any]:
+    """Buton / comandă vocală „Ajutor": alarmă critică pe panou (și notificările configurate)."""
+    who = (access.session or {}).get("label") or (access.device or {}).get("name") or "panou"
+    await hub.trigger_alert(
+        rule="sos",
+        severity="critical",
+        message=f"SOS: {who} a cerut ajutor!",
+        latch_relay=False,
+        now_mono=time.monotonic(),
+        details={"by": who, "device": (access.device or {}).get("name")},
+    )
+    await hub.broadcast_state()
+    return {"ok": True}

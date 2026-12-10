@@ -1,5 +1,6 @@
 // Ecranul „Medicamente" al persoanei vârstnice: text mare, următoarea pastilă, butonul „Am luat pastila"
 // și istoricul aderenței. Deschis doar vârstnicului (PIN-ul lui) și administratorului.
+import { canScanBarcode, scanBarcode } from '../barcode.js';
 import { api } from '../api.js';
 import { currentAccess } from '../access.js';
 import { icon } from '../icons.js';
@@ -196,6 +197,9 @@ export default {
             </div>
             ${isAdmin && !med && seniors.length > 1 ? `<div class="field"><label>Pentru</label><div class="seg full" data-seg="owner">${seniors.map((p) => `<button type="button" data-v="${p.id}" class="${p.id === owner ? 'active' : ''}">${esc(p.name)}</button>`).join('')}</div></div>` : ''}
             <div class="field"><label>Observații</label><input class="input" id="mf-notes" maxlength="200" placeholder="ex. după masă" value="${esc(med?.notes || '')}" /></div>
+            <div class="field"><label>Cod de bare de pe cutie (opțional — pentru „Ce medicament țin în mână?”)</label>
+              <div class="row" style="display:flex;gap:8px"><input class="input" id="mf-barcode" maxlength="64" inputmode="numeric" placeholder="ex. 5941234567890" value="${esc(med?.barcode || '')}" />
+              ${canScanBarcode() ? `<button class="btn sm" type="button" data-a="scan">${icon('camera')}Fă o poză</button>` : ''}</div></div>
             <div class="field"><label>Orele din zi</label>
               <div class="sr-times" id="mf-times"></div>
               <div class="row" style="display:flex;gap:8px;align-items:center;margin-top:4px">
@@ -233,6 +237,13 @@ export default {
             if (rm) { times.delete(rm.dataset.trm); paintTimes(); return; }
             const a = e.target.closest('[data-a]')?.dataset.a;
             if (a === 'time-add') { times.add(`${pad2(h)}:${pad2(mi)}`); paintTimes(); }
+            if (a === 'scan') {
+              try {
+                const code = await scanBarcode();
+                if (code) { $('#mf-barcode', host).value = code; toast(`Cod citit: ${code}`, 'ok', 2000); }
+                else toast('Nu am găsit niciun cod de bare în poză. Încearcă mai aproape, cu lumină bună.', 'error');
+              } catch (err) { toast(err.message, 'error'); }
+            }
             if (a === 'back') { host.onclick = listClick; paintList(); }
             if (a === 'save') {
               const body = {
@@ -240,6 +251,7 @@ export default {
                 dose: $('#mf-dose', host).value.trim(),
                 notes: $('#mf-notes', host).value.trim(),
                 times: [...times].sort(),
+                barcode: $('#mf-barcode', host).value.trim(),
               };
               if (isAdmin && !med && owner != null) body.person_id = owner;
               if (!body.name) { toast('Scrie numele medicamentului.', 'error'); return; }
