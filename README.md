@@ -61,6 +61,7 @@ flowchart LR
 | [`hub.py`](hub.py) & [`edgeguard/`](edgeguard/api.py) | Backend FastAPI (`:8000`) modularizat în pachetul `edgeguard/` ([`config.py`](edgeguard/config.py), [`models.py`](edgeguard/models.py), [`store.py`](edgeguard/store.py), [`rules.py`](edgeguard/rules.py), [`workers.py`](edgeguard/workers.py), [`api.py`](edgeguard/api.py)) cu `hub.py` ca shim compatibil pentru `uvicorn hub:app`: middleware strict IP + `X-API-Key`, motor de reguli, CareLedger RFID, Watchdog cu stare `stale`, SQLite WAL cu fallback SD, persistență `runtime_state.json`, Active Net Probe și worker Telegram `alert_outbox` cu backoff exponențial. |
 | [`vision.py`](vision.py) | Proces separat (`edge-vision.service`): captură CSI 640×360 @ 3–5 FPS prin `picamera2`, detecție mișcare ROI în RAM (frame differencing + debounce), raportare non-blocantă către `POST /api/vision` și micro-server loopback `127.0.0.1:8001/snapshot` (rotație strictă 200 JPG). |
 | [`frontend/`](frontend/index.html) & [`edgeguard/home.py`](edgeguard/home.py) | Panoul Smart Home multi-pagină (`/app/`): termostat, confort, vreme Open-Meteo, alerte, notițe/sarcini cu mementouri, istoric senzori. |
+| [`edgeguard/access.py`](edgeguard/access.py) & [`edgeguard/meds.py`](edgeguard/meds.py) | Niveluri de acces ale panoului (dashboard / utilizator / admin) deblocate cu RFID, cod de admin sau **PIN personal** pentru persoanele fără cartelă; **medicamentele persoanei vârstnice** (program, mementouri, doze ratate, istoric de aderență). |
 | [`frontend/`](frontend/) | Panoul touch 7" multi-pagină servit de `hub.py` la `/app/` (exclusiv `127.0.0.1`); `GET /` redirecționează aici. |
 | [`profiles.json`](profiles.json) | Configurația versionată pentru profilurile `senior`, `child`, `caregiver`, maparea cardurilor RFID, politica de notificări/outbox și multiplicatorul Demo Mode. |
 | [`node_mega/node_mega.ino`](node_mega/node_mega.ino) | Firmware Arduino Mega 2560 + OSOYOO MEGA-IoT Shield (fără `String`, WiFiEsp DHCP, ISR PIR, MQ-2 warm-up 90s, RC522 1 MHz SPI, DHT11 safe, releu D6 și comutator `USE_SERIAL_FALLBACK`). |
@@ -75,7 +76,7 @@ flowchart LR
 | [`infra/rpi4/start_kiosk.sh`](infra/rpi4/start_kiosk.sh) & [`infra/rpi4/fstab_ssd.example`](infra/rpi4/fstab_ssd.example) | Wrapper Chromium `--kiosk` nativ pe Wayland cu așteptare `/health`, curățare `Singleton*` și configurare audio PipeWire (`wpctl`), plus exemplu opțional `/etc/fstab` pentru Micro SSD (`/mnt/ssd`). |
 | [`infra/rpi4/systemd/edge-core.service`](infra/rpi4/systemd/edge-core.service), [`edge-vision.service`](infra/rpi4/systemd/edge-vision.service), [`edge-serial-bridge.service`](infra/rpi4/systemd/edge-serial-bridge.service), [`wlan0-powersave.service`](infra/rpi4/systemd/wlan0-powersave.service) | Unități systemd least-privilege (`hub.py` cu `EDGE_HOST`/`EDGE_PORT`, `vision.py`, Plan B USB `serial_bridge.py` dezactivat implicit și `wlan0-powersave.service`). |
 | [`.env.example`](.env.example), [`requirements.txt`](requirements.txt), [`requirements-vision.txt`](requirements-vision.txt), [`requirements-dev.txt`](requirements-dev.txt) | Template variabile de mediu și liste fixate de dependențe Python 3.11 (hub, vision, teste). |
-| [`tests/`](tests/conftest.py) & [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Suită `pytest` fără hardware ([`test_access.py`](tests/test_access.py), [`test_validation.py`](tests/test_validation.py), [`test_rule_engine.py`](tests/test_rule_engine.py), [`test_security.py`](tests/test_security.py), [`test_workers_and_state.py`](tests/test_workers_and_state.py), [`test_serial_and_vision.py`](tests/test_serial_and_vision.py)) și pipeline CI GitHub Actions (Python 3.11 + Node 20). |
+| [`tests/`](tests/conftest.py) & [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Suită `pytest` fără hardware ([`test_access.py`](tests/test_access.py), [`test_validation.py`](tests/test_validation.py), [`test_rule_engine.py`](tests/test_rule_engine.py), [`test_security.py`](tests/test_security.py), [`test_workers_and_state.py`](tests/test_workers_and_state.py), [`test_serial_and_vision.py`](tests/test_serial_and_vision.py), [`test_panel_access.py`](tests/test_panel_access.py), [`test_persons_and_meds.py`](tests/test_persons_and_meds.py)) și pipeline CI GitHub Actions (Python 3.11 + Node 20). |
 | [`index.html`](index.html), [`src/App.tsx`](src/App.tsx), [`src/infraGenerator.ts`](src/infraGenerator.ts) | Consola web React/Vite de configurare Faza 0–5, preview kiosk 1:1 și generator de artefacte exportabile (separată de [`kiosk/index.html`](kiosk/index.html)). |
 
 ---
@@ -126,6 +127,27 @@ Interfața principală a kiosk-ului este un panou de comandă pentru ambianța c
 4. [`edgeguard/home.py`](edgeguard/home.py) rulează două bucle: **control** (la 10s: cerere termostat cu histerezis și program eco, alerte de confort cu perioadă de grație de 2 min și cooldown de 30 min, mementouri scadente, eșantion de istoric la 1 min, păstrat 14 zile) și **vreme** (Open-Meteo la 30 min, doar când uplink-ul e online; ultima prognoză e păstrată în SQLite pentru afișare offline).
 
 **Pagini:** Acasă (layout-ul din design: cameră live, istoric senzori, vreme, răsărit/apus, sarcina următoare, cadran termostat, dispozitive), Climat (moduri, ținte confort/eco, histerezis, interval eco, limite de confort, grafic 24h), Vreme (orar 24h, 7 zile, căutare localitate), Alerte (stare alarmă, filtre, confirmare), Notițe (sarcini cu termen și prioritate, notițe libere), Setări (profil, Telegram, mod demo, calibrare MQ-2, fus orar, stare sistem). Câmpurile de text au tastatură pe ecran cu diacritice.
+
+### Acces: cartele RFID, cod de admin și PIN personal
+
+| Cine | Cum intră | Nivel | Medicamente |
+| --- | --- | --- | --- |
+| Oricine | fără autentificare (mod dashboard) | lumini, temperatură, alerte (citire) | blocat |
+| Cartelă de utilizator (`senior`) | RFID | Utilizator: + Climat, Vreme, Notițe, camera live | blocat |
+| Persoană fără cartelă, tip **Copil** / **Adult** | PIN personal (4–8 cifre) | Utilizator | blocat |
+| Persoană fără cartelă, tip **Senior** | PIN personal | Utilizator | **doar medicamentele ei** |
+| Cartelă de admin (`caregiver`/`parent`) sau cod de admin | RFID / PIN | Administrator | toate (adăugare/modificare) |
+
+- Persoanele cu PIN se gestionează din **Setări → Cartele RFID & persoane cu PIN** (necesită administrator + codul de admin). PIN-urile sunt salvate ca hash PBKDF2, trebuie să fie unice și diferite de codul de admin; 5 încercări greșite blochează tastatura 60s.
+- Sesiunea se închide automat după `EDGE_PANEL_IDLE_SEC` (implicit 300s) fără activitate.
+
+### Medicamente pentru persoana vârstnică (`/app/#/medicamente`)
+
+- Medicamentele (nume, doză, observații, ore fixe pe zi) aparțin persoanei de tip **Senior** și sunt salvate în SQLite (`medications`, `med_doses`). Le pot adăuga vârstnicul (intrat cu PIN-ul lui) și administratorul.
+- La ora programată, bucla de control creează doza și un memento. Pe ecranul comun apare doar un banner generic („E ora medicamentelor pentru …”), fără numele medicamentelor; detaliile se văd după intrarea cu PIN.
+- Vârstnicul confirmă cu butonul **„Am luat pastila”** (cu până la 30 min înainte de oră). Doza neconfirmată în 60 min devine **ratată** și apare ca avertisment în Alerte.
+- Pagina arată următorul medicament (text mare), lista de azi, aderența pe 7 zile și un istoric pe 30 de zile pe medicament.
+- API (loopback, doar vârstnic/admin): `GET /api/meds`, `GET /api/meds/history?days=`, `POST|PUT|DELETE /api/meds/manage[/{id}]`, `POST /api/meds/confirm-now`, `POST /api/meds/doses/{id}/confirm`. Persoane: `GET|POST /api/persons`, `PATCH|DELETE /api/persons/{id}`.
 
 > Releul D6 este folosit pentru încuietoare. Termostatul calculează cererea de încălzire/răcire (`home.thermostat.demand`), dar până la conectarea unui al doilea releu sau a unei prize smart nu comandă un element fizic.
 
