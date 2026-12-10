@@ -202,7 +202,7 @@ class RoomsController:
             hub = self.home.hub
             thermo = self.home.evaluate_thermostat()
             view.update(
-                light_on=bool(hub.relay_active),
+                light_on=self._hw_light_on(),
                 brightness=100,
                 climate_on=thermo["mode"] != "off",
                 target_c=thermo["target_c"],
@@ -212,6 +212,21 @@ class RoomsController:
                 demand=thermo["demand"],
             )
         return view
+
+    def _hw_light_on(self) -> bool:
+        """Starea reală a releului: comanda în așteptare, altfel ce raportează Arduino (hw_relay).
+
+        `hub.relay_active` singur nu ajunge: HOLD_OPEN nu îl setează, iar releul pornit de Arduino
+        apare doar în `sensors.hw_relay`. Fără asta planul arăta „Stins” cu lumina aprinsă, iar
+        următoarea atingere trimitea din nou „aprinde” în loc de „stinge”.
+        """
+        hub = self.home.hub
+        pending = hub.pending_relay_cmd
+        if pending == "HOLD_OPEN":
+            return True
+        if pending == "LOCK":
+            return False
+        return bool(hub.relay_active or hub.sensors.get("hw_relay"))
 
     def snapshot(self) -> dict[str, Any]:
         return {

@@ -29,34 +29,8 @@ function greeting(hh) {
   return 'Noapte bună';
 }
 
-// Ilustrația camerei când nu există cadru de la cameră (blocată sau offline).
-const ROOM_ART = `
-  <svg class="room-art" viewBox="0 0 330 212" preserveAspectRatio="xMidYMid slice">
-    <defs>
-      <linearGradient id="win" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2a55"/><stop offset="1" stop-color="#0b1022"/></linearGradient>
-      <linearGradient id="sofa" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e8ebf2"/><stop offset="1" stop-color="#9aa3b5"/></linearGradient>
-      <linearGradient id="floor" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2f44"/><stop offset="1" stop-color="#121420"/></linearGradient>
-      <linearGradient id="led" x1="0" x2="1"><stop offset="0" stop-color="#ff4fd8"/><stop offset=".35" stop-color="#7b5cff"/><stop offset=".65" stop-color="#23b4ff"/><stop offset="1" stop-color="#ffb347"/></linearGradient>
-    </defs>
-    <rect width="330" height="212" fill="#161a2c"/>
-    <rect x="0" y="0" width="330" height="14" fill="url(#led)" opacity=".55"/>
-    <g fill="url(#win)" stroke="#2c3350" stroke-width="2">
-      <rect x="22" y="44" width="70" height="92" rx="2"/><rect x="104" y="44" width="70" height="92" rx="2"/><rect x="186" y="44" width="70" height="92" rx="2"/>
-    </g>
-    <g fill="#ffd77a" opacity=".75">
-      ${Array.from({ length: 46 }, (_, i) => `<rect x="${26 + ((i * 37) % 226)}" y="${70 + ((i * 53) % 60)}" width="2" height="2"/>`).join('')}
-    </g>
-    <g fill="#2d3a6e" opacity=".9">
-      <rect x="30" y="96" width="14" height="40"/><rect x="50" y="84" width="10" height="52"/><rect x="112" y="100" width="18" height="36"/><rect x="136" y="78" width="12" height="58"/><rect x="196" y="92" width="16" height="44"/><rect x="220" y="104" width="22" height="32"/>
-    </g>
-    <rect x="270" y="40" width="40" height="80" rx="3" fill="#0f1220" stroke="#2c3350"/>
-    <rect x="276" y="70" width="28" height="18" rx="2" fill="#2a6cff" opacity=".8"/>
-    <rect x="0" y="136" width="330" height="76" fill="url(#floor)"/>
-    <ellipse cx="160" cy="170" rx="120" ry="14" fill="#27d7c7" opacity=".12"/>
-    <path d="M40 150h170a10 10 0 0 1 10 10v14H30v-14a10 10 0 0 1 10-10Z" fill="url(#sofa)"/>
-    <rect x="30" y="140" width="190" height="16" rx="7" fill="#f2f4f8"/>
-    <rect x="230" y="160" width="60" height="10" rx="3" fill="#cfd5e3"/>
-  </svg>`;
+// Fotografia camerei de zi, afișată când nu există cadru de la cameră (blocată sau offline).
+const ROOM_ART = '<div class="room-art room-photo" role="img" aria-label="Camera de zi"></div>';
 
 /** Inel mic pentru senzori (0–100%). */
 function ringSvg(pct, color, ic) {

@@ -325,7 +325,7 @@ export default {
       const glow = TONE_GLOW[r.tone] || TONE_GLOW.warm;
       return `
         <div class="rp-head"><div class="w-ic">${icon(r.icon)}</div>
-          <div class="grow"><h2>${esc(r.name)}</h2><div class="sub">${r.area_m2} m² · ${r.hw ? 'senzor și releu reale' : 'fără senzor'}</div></div>
+          <div class="grow"><h2>${esc(r.name)}</h2><div class="sub">${r.area_m2} m² · ${r.hw ? 'senzori reali, lumină pe releu' : 'fără senzor'}</div></div>
           <button class="round-btn pill-glass" data-a="close" title="Toată casa">${icon('x')}</button></div>
 
         <div class="rp-sec pill-glass">
@@ -341,7 +341,7 @@ export default {
 
         <div class="rp-sec pill-glass">
           <div class="rp-row"><span class="rp-ic" style="${r.light_on ? 'background:linear-gradient(135deg,#ffd58a,#ff9a3c);color:#3a2000' : ''}">${icon('bulb')}</span>
-            <div class="grow"><div class="t">Lumină</div><div class="d">${r.hw ? 'Releu D6 · pornit/oprit' : r.light_on ? `${r.brightness}% · ${TONES.find((t) => t[0] === r.tone)?.[1] || ''}` : 'Stinsă'}</div></div>
+            <div class="grow"><div class="t">Lumină</div><div class="d">${r.hw ? (r.light_on ? 'Aprinsă · doar pornit/oprit' : 'Stinsă · doar pornit/oprit') : r.light_on ? `${r.brightness}% · ${TONES.find((t) => t[0] === r.tone)?.[1] || ''}` : 'Stinsă'}</div></div>
             <button data-a="light">${switchHtml(r.light_on)}</button></div>
           ${r.dimmable ? `<div class="range-row">${rangeHtml('brightness', r.brightness, glow[0], glow[1], !r.light_on)}<span class="pct" data-pct="brightness">${r.brightness}%</span></div>
           <div class="tones">${TONES.map(([k, l, c]) => `<button data-tone="${k}" class="${r.tone === k ? 'active' : ''}" ${r.light_on ? '' : 'disabled'}><i style="background:${c}"></i>${l}</button>`).join('')}</div>` : ''}

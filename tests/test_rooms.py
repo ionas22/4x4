@@ -58,6 +58,18 @@ async def test_hw_room_drives_relay_and_thermostat(make_client: Any, hub_module:
         resp = await client.patch(f"/api/home/rooms/{HW_ROOM}", json={"light_on": True})
         assert resp.status_code == 200
         assert hub_module.hub.pending_relay_cmd == "HOLD_OPEN"
+        assert resp.json()["light_on"] is True
+
+        # Arduino a preluat comanda și raportează releul pornit: lumina rămâne „aprinsă”
+        hub_module.hub.pending_relay_cmd = None
+        hub_module.hub.relay_active = False
+        hub_module.hub.sensors["hw_relay"] = True
+        assert (await client.get("/api/home/rooms")).json()["items"][0]["light_on"] is True
+
+        # Următoarea atingere stinge lumina (nu mai trimite iar „aprinde”)
+        resp = await client.patch(f"/api/home/rooms/{HW_ROOM}", json={"light_on": False})
+        assert hub_module.hub.pending_relay_cmd == "LOCK"
+        assert resp.json()["light_on"] is False
 
         # Releul nu poate fi dimat
         assert (await client.patch(f"/api/home/rooms/{HW_ROOM}", json={"brightness": 50})).status_code == 422

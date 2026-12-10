@@ -523,6 +523,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .w-cam { grid-area: cam; padding: 0; color: #fff; }
 .w-cam .room-art, .w-cam img { position: absolute; inset: 0; width: 100%; height: 100%; }
 .w-cam img { object-fit: cover; opacity: 0; transition: opacity .5s; }
+.w-cam .room-photo { background: url(../img/living.jpg) center 42% / cover no-repeat; }
 .w-cam img.ready { opacity: 1; }
 .w-cam .shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.25) 0%, rgba(0,0,0,0) 35%, rgba(0,0,0,0) 55%, rgba(8,8,12,.78) 100%); }
 .w-cam .cam-top { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; align-items: center; justify-content: space-between; z-index: 2; }
