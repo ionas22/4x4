@@ -11,8 +11,17 @@ export function currentAccess() {
 }
 
 export function can(needed) {
+  if (needed === 'meds') return canMeds();
   return RANK[currentAccess().level] >= RANK[needed];
 }
+
+/** Pagina Medicamente: doar vârstnicul intrat cu PIN-ul lui sau administratorul. */
+export function canMeds() {
+  const acc = currentAccess();
+  return acc.meds_access === 'senior' || acc.meds_access === 'admin';
+}
+
+export const MEDS_LOCKED_MSG = 'Pagina „Medicamente” este doar pentru persoana vârstnică. Introdu PIN-ul ei.';
 
 /** Fereastra „Apropie cartela" (+ tastatură PIN: cod de admin sau PIN personal fără cartelă). */
 export function openUnlock(needed = 'user', reason = '') {
@@ -24,7 +33,7 @@ export function openUnlock(needed = 'user', reason = '') {
     <div style="text-align:center;padding:6px 0 2px">
       <div class="rfid-orb">${icon('fingerprint')}</div>
       <h3 style="margin-top:14px">Apropie cartela de cititor</h3>
-      <div class="small muted" style="margin-top:6px;line-height:1.5">${esc(reason || `Această funcție necesită o cartelă de ${LEVEL_NAMES[needed].toLowerCase()}.`)}</div>
+      <div class="small muted" style="margin-top:6px;line-height:1.5">${esc(reason || `Această funcție necesită o cartelă de ${LEVEL_NAMES[needed]?.toLowerCase() || 'utilizator'}.`)}</div>
       <div class="tiny muted" style="margin-top:6px">Acum: ${esc(LEVEL_NAMES[acc.level])}</div>
     </div>
     ${acc.pin_enabled ? `
@@ -50,11 +59,14 @@ export function openUnlock(needed = 'user', reason = '') {
     });
   });
   // Se închide singură când nivelul crește (cartela a fost scanată).
+  const startSession = JSON.stringify(acc.session || null);
   const unsub = live.subscribe((s) => {
     const lvl = s?.access?.level || 'guest';
-    if (RANK[lvl] > startRank || !document.querySelector('.rfid-orb')) {
+    // Se închide și când alt utilizator de același nivel intră (ex. copil -> vârstnic).
+    const changed = RANK[lvl] > startRank || (s?.access?.session && JSON.stringify(s.access.session) !== startSession);
+    if (changed || !document.querySelector('.rfid-orb')) {
       unsub();
-      if (RANK[lvl] > startRank) {
+      if (changed) {
         close();
         toast(`Bun venit${s.access.session?.label ? `, ${s.access.session.label}` : ''} — ${LEVEL_NAMES[lvl]}`, 'ok', 3000);
       }

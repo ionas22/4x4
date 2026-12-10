@@ -441,6 +441,14 @@ class HomeController:
             "data": self.weather,
         }
 
+    async def _meds_for_session(self) -> dict[str, Any] | None:
+        if self.hub.access is None:
+            return None
+        scope, person_id = self.hub.access.meds_scope()
+        if scope == "none":
+            return None
+        return await self.meds.today_view(person_id)
+
     # ---------------------------------------------------------- snapshot WS
     async def build_snapshot(self) -> dict[str, Any]:
         notes = await self.store.list_notes()
@@ -463,7 +471,9 @@ class HomeController:
             "comfort": {**self.settings.comfort.model_dump(), "active": list(self.comfort_active)},
             "weather": weather_compact,
             "weather_error": self.weather_error,
-            "meds": await self.meds.today_view(),
+            # Detaliile medicamentelor doar pentru vârstnic/admin; pe ecranul comun doar mementoul generic.
+            "meds": await self._meds_for_session(),
+            "meds_alert": await self.meds.alert_view(),
             "notes": {
                 "open_todos": len(open_todos),
                 "overdue": len(overdue),

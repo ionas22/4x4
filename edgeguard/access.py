@@ -65,8 +65,8 @@ _GUEST_ANY = frozenset(
         "/api/access/pin",
     }
 )
-# Prefixe GET de citire permise în modul dashboard (ecranul de medicamente pentru senior)
-_GUEST_GET_PREFIX = ("/api/meds",)
+# Medicamentele: nivel utilizator + verificare suplimentară `meds_scope()` (doar vârstnicul sau adminul)
+MEDS_PREFIX = "/api/meds"
 _USER_PATHS = frozenset(
     {
         "/api/acknowledge",
@@ -82,8 +82,10 @@ def required_level(method: str, path: str) -> Level:
     """Nivelul minim pentru o rută de control loopback; implicit admin pentru orice rută nelistată."""
     if path in ("/", "/ws") or path == "/app" or path.startswith("/app/"):
         return "guest"
-    if path in _GUEST_ANY or (method == "GET" and (path in _GUEST_GET or path.startswith(_GUEST_GET_PREFIX))):
+    if path in _GUEST_ANY or (method == "GET" and path in _GUEST_GET):
         return "guest"
+    if path.startswith(MEDS_PREFIX):
+        return "user"
     if path in _USER_PATHS or path == "/api/notes" or path.startswith("/api/notes/"):
         return "user"
     return "admin"
@@ -276,6 +278,17 @@ class PanelAccess:
             return "locked", None
         return "bad", None
 
+    def meds_scope(self) -> tuple[Literal["none", "senior", "admin"], int | None]:
+        """Cine vede medicamentele: vârstnicul intrat cu PIN-ul lui (doar ale lui) sau administratorul (toate).
+        Ceilalți (copii, cartele de utilizator, modul dashboard) nu au acces."""
+        level = self.effective_level()
+        sess = self.session or {}
+        if sess.get("via") == "person_pin" and sess.get("role") == "senior" and sess.get("person_id") is not None:
+            return "senior", int(sess["person_id"])
+        if level == "admin":
+            return "admin", None
+        return "none", None
+
     def snapshot(self) -> dict[str, Any]:
         level = self.effective_level()
         remaining = None
@@ -290,6 +303,7 @@ class PanelAccess:
             "idle_timeout_sec": int(self.idle_timeout_sec),
             "pin_enabled": self.code_configured or self.persons_count > 0,
             "persons_count": self.persons_count,
+            "meds_access": self.meds_scope()[0],
             "code_configured": self.code_configured,
             "rfid_config_open": self.rfid_config_open() if level == "admin" else False,
         }

@@ -227,6 +227,10 @@ class SQLiteStore:
                 cur.execute(
                     "CREATE INDEX IF NOT EXISTS idx_med_doses_date ON med_doses(slot_date, slot_time);"
                 )
+                # Migrare: medicamentele aparțin unei persoane (vârstnicul care intră cu PIN)
+                med_cols = {str(r["name"]) for r in cur.execute("PRAGMA table_info(medications)").fetchall()}
+                if "person_id" not in med_cols:
+                    cur.execute("ALTER TABLE medications ADD COLUMN person_id INTEGER")
                 cur.execute("COMMIT")
             except Exception:
                 cur.execute("ROLLBACK")
@@ -899,6 +903,21 @@ class SQLiteStore:
         )
         return count > 0
 
+    async def claim_orphan_medications(self, person_id: int) -> int:
+        """Medicamentele fără proprietar (create înainte de legarea de persoană) trec la vârstnic."""
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync, "UPDATE medications SET person_id = ? WHERE person_id IS NULL", (person_id,)
+        )
+        return count
+
+    async def archive_person_medications(self, person_id: int) -> int:
+        _, count = await asyncio.to_thread(
+            self._execute_write_sync,
+            "UPDATE medications SET archived = 1, updated_at = ? WHERE person_id = ? AND archived = 0",
+            (utc_now_iso(), person_id),
+        )
+        return count
+
     async def delete_person(self, person_id: int) -> bool:
         _, count = await asyncio.to_thread(self._execute_write_sync, "DELETE FROM persons WHERE id = ?", (person_id,))
         return count > 0
@@ -916,29 +935,39 @@ class SQLiteStore:
             "dose": str(r["dose"]),
             "notes": str(r["notes"]),
             "times": sorted(times),
+            "person_id": r["person_id"],
             "archived": bool(r["archived"]),
             "created_at": str(r["created_at"]),
             "updated_at": str(r["updated_at"]),
         }
 
-    async def list_medications(self, include_archived: bool = False) -> list[dict[str, Any]]:
-        where = "" if include_archived else "WHERE archived = 0"
-        rows = await self._query(f"SELECT * FROM medications {where} ORDER BY name COLLATE NOCASE ASC, id ASC")
+    async def list_medications(
+        self, include_archived: bool = False, person_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        where: list[str] = [] if include_archived else ["archived = 0"]
+        params: tuple[Any, ...] = ()
+        if person_id is not None:
+            where.append("person_id = ?")
+            params = (person_id,)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        rows = await self._query(f"SELECT * FROM medications {clause} ORDER BY name COLLATE NOCASE ASC, id ASC", params)
         return [self._med_row_to_dict(r) for r in rows]
 
     async def get_medication(self, med_id: int) -> dict[str, Any] | None:
         rows = await self._query("SELECT * FROM medications WHERE id = ?", (med_id,))
         return self._med_row_to_dict(rows[0]) if rows else None
 
-    async def create_medication(self, name: str, dose: str, notes: str, times: list[str]) -> dict[str, Any]:
+    async def create_medication(
+        self, name: str, dose: str, notes: str, times: list[str], person_id: int | None = None
+    ) -> dict[str, Any]:
         now = utc_now_iso()
         med_id, _ = await asyncio.to_thread(
             self._execute_write_sync,
             """
-            INSERT INTO medications (name, dose, notes, times_json, archived, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 0, ?, ?)
+            INSERT INTO medications (name, dose, notes, times_json, archived, created_at, updated_at, person_id)
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?)
             """,
-            (name, dose, notes, json.dumps(sorted(set(times))), now, now),
+            (name, dose, notes, json.dumps(sorted(set(times))), now, now, person_id),
         )
         med = await self.get_medication(med_id)
         assert med is not None
@@ -947,7 +976,7 @@ class SQLiteStore:
     async def update_medication(self, med_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
         sets: list[str] = []
         params: list[Any] = []
-        for key in ("name", "dose", "notes", "archived"):
+        for key in ("name", "dose", "notes", "archived", "person_id"):
             if key in fields:
                 sets.append(f"{key} = ?")
                 params.append(int(fields[key]) if key == "archived" else fields[key])
@@ -972,6 +1001,7 @@ class SQLiteStore:
             "med_id": int(r["med_id"]),
             "med_name": str(r["med_name"]) if "med_name" in keys else None,
             "med_dose": str(r["med_dose"]) if "med_dose" in keys else None,
+            "person_id": r["person_id"] if "person_id" in keys else None,
             "slot_date": str(r["slot_date"]),
             "slot_time": str(r["slot_time"]),
             "due_at": str(r["due_at"]),
@@ -982,7 +1012,7 @@ class SQLiteStore:
         }
 
     _DOSE_SELECT = """
-        SELECT d.*, m.name AS med_name, m.dose AS med_dose
+        SELECT d.*, m.name AS med_name, m.dose AS med_dose, m.person_id AS person_id
         FROM med_doses d JOIN medications m ON m.id = d.med_id
     """
 

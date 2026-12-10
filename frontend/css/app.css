@@ -796,6 +796,8 @@ input, textarea { user-select: text; -webkit-user-select: text; }
   box-shadow: 0 8px 24px rgba(0,0,0,.35);
 }
 .setup-banner svg { width: 15px; height: 15px; }
+.meds-banner { background: linear-gradient(135deg, var(--orange), #ff6a2b); color: #fff; height: 38px; font-size: 13px; }
+.meds-banner svg { width: 17px; height: 17px; }
 .rfid-orb {
   width: 84px; height: 84px; margin: 4px auto 0;
   border-radius: 50%;
@@ -882,3 +884,13 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .sr-times { display: flex; flex-wrap: wrap; gap: 6px; min-height: 28px; align-items: center; }
 .sr-times .chip button { display: grid; place-items: center; width: 16px; height: 16px; color: var(--muted); }
 .sr-times .chip button svg { width: 12px; height: 12px; }
+.sr-take {
+  margin-top: auto;
+  height: 64px; border-radius: 18px;
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+  font-size: 22px; font-weight: 700; color: #fff;
+  background: linear-gradient(135deg, #5bd13a, #2fa84f);
+  box-shadow: 0 10px 26px rgba(70, 200, 80, .35);
+}
+.sr-take svg { width: 28px; height: 28px; stroke-width: 3; }
+.sr-take:active { transform: scale(.97); }

@@ -675,6 +675,8 @@ async def patch_person(person_id: int, body: PersonUpdateIn) -> dict[str, Any]:
 async def delete_person(person_id: int) -> dict[str, Any]:
     if not await store.delete_person(person_id):
         raise HTTPException(status_code=404, detail="Persoana nu există.")
+    # Medicamentele vârstnicului șters ies din program (istoricul rămâne).
+    await store.archive_person_medications(person_id)
     await access.refresh_persons()
     sess = access.session or {}
     if sess.get("person_id") == person_id:
@@ -687,32 +689,72 @@ async def delete_person(person_id: int) -> dict[str, Any]:
 
 
 # =============================================================================
-# Medicamente: ecranul senior (citire liberă), gestionare (admin), confirmare manuală (admin)
+# Medicamente: doar vârstnicul (intrat cu PIN-ul lui, vede doar ale lui) și administratorul.
+# Middleware-ul cere nivel utilizator; aici se verifică în plus cine este sesiunea.
 # =============================================================================
+
+
+def _meds_scope() -> int | None:
+    """Întoarce persoana la care se limitează cererea (None = admin, toate) sau 403."""
+    scope, person_id = access.meds_scope()
+    if scope == "none":
+        raise HTTPException(
+            status_code=403,
+            detail="Medicamentele sunt doar pentru persoana vârstnică (intră cu PIN-ul ei) sau administrator.",
+        )
+    return person_id
+
+
+def _who() -> str:
+    return str((access.session or {}).get("label") or "panou")
+
+
+async def _owned_med(med_id: int, person_id: int | None) -> dict[str, Any]:
+    med = await store.get_medication(med_id)
+    if med is None or med["archived"] or (person_id is not None and med["person_id"] != person_id):
+        raise HTTPException(status_code=404, detail="Medicamentul nu există.")
+    return med
 
 
 @app.get("/api/meds")
 async def get_meds() -> dict[str, Any]:
-    return {"medications": await store.list_medications(), "today": await home.meds.today_view()}
+    person_id = _meds_scope()
+    return {
+        "medications": await home.meds.active_meds(person_id),
+        "today": await home.meds.today_view(person_id),
+        "seniors": [{"id": k, "name": v} for k, v in (await home.meds.seniors()).items()],
+    }
 
 
 @app.get("/api/meds/history")
 async def get_meds_history(days: int = Query(14, ge=1, le=90)) -> dict[str, Any]:
-    return await home.meds.history(days)
+    return await home.meds.history(days, _meds_scope())
 
 
 @app.post("/api/meds/manage")
 async def post_med(body: MedicationIn) -> dict[str, Any]:
-    med = await store.create_medication(body.name.strip(), body.dose.strip(), body.notes.strip(), body.times)
+    person_id = _meds_scope()
+    seniors = await home.meds.seniors()
+    if person_id is None:  # administrator: pentru vârstnicul ales sau singurul înregistrat
+        if body.person_id is not None:
+            person_id = body.person_id
+        elif len(seniors) == 1:
+            person_id = next(iter(seniors))
+    if person_id not in seniors:
+        raise HTTPException(
+            status_code=409,
+            detail="Înregistrează întâi persoana vârstnică (Setări → Cartele → Persoane cu PIN, tip Senior)."
+            if not seniors
+            else "Alege persoana vârstnică pentru acest medicament.",
+        )
+    med = await store.create_medication(body.name.strip(), body.dose.strip(), body.notes.strip(), body.times, person_id)
     await hub.broadcast_state()
     return med
 
 
 @app.put("/api/meds/manage/{med_id}")
 async def put_med(med_id: int, body: MedicationIn) -> dict[str, Any]:
-    med = await store.get_medication(med_id)
-    if med is None or med["archived"]:
-        raise HTTPException(status_code=404, detail="Medicamentul nu există.")
+    await _owned_med(med_id, _meds_scope())
     updated = await store.update_medication(
         med_id, {"name": body.name.strip(), "dose": body.dose.strip(), "notes": body.notes.strip(), "times": body.times}
     )
@@ -723,9 +765,7 @@ async def put_med(med_id: int, body: MedicationIn) -> dict[str, Any]:
 @app.delete("/api/meds/manage/{med_id}")
 async def delete_med(med_id: int) -> dict[str, Any]:
     """Arhivează medicamentul: dispare din program, dar istoricul aderenței rămâne."""
-    med = await store.get_medication(med_id)
-    if med is None or med["archived"]:
-        raise HTTPException(status_code=404, detail="Medicamentul nu există.")
+    await _owned_med(med_id, _meds_scope())
     await store.update_medication(med_id, {"archived": True})
     await home.meds.tick()
     await hub.broadcast_state()
@@ -734,18 +774,19 @@ async def delete_med(med_id: int) -> dict[str, Any]:
 
 @app.post("/api/meds/doses/{dose_id}/confirm")
 async def post_confirm_dose(dose_id: int) -> dict[str, Any]:
-    who = (access.session or {}).get("label") or "panou"
-    dose = await home.meds.confirm_dose(dose_id, by=str(who))
-    if dose is None:
+    person_id = _meds_scope()
+    dose = await store.get_dose(dose_id)
+    if dose is None or (person_id is not None and dose["person_id"] != person_id):
         raise HTTPException(status_code=404, detail="Doza nu există.")
+    confirmed = await home.meds.confirm_dose(dose_id, by=_who())
     await hub.broadcast_state()
-    return dose
+    return confirmed or {}
 
 
 @app.post("/api/meds/confirm-now")
 async def post_confirm_now() -> dict[str, Any]:
-    """Confirmă din panou toate dozele scadente acum (alternativă la cartelă, nivel admin)."""
-    who = (access.session or {}).get("label") or "panou"
-    doses = await home.meds.confirm_doses(await home.meds.confirmable_doses(), by=str(who), via="panel", details={})
+    """„Am luat pastila": confirmă toate dozele scadente acum ale vârstnicului (sau toate, pentru admin)."""
+    person_id = _meds_scope()
+    doses = await home.meds.confirm_doses(await home.meds.confirmable_doses(person_id), by=_who(), via="panel")
     await hub.broadcast_state()
     return {"ok": True, "confirmed": len(doses)}

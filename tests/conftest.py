@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -14,6 +16,16 @@ import pytest
 import pytest_asyncio
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Plasă de siguranță: setate înainte de ORICE import `edgeguard.*` (inclusiv importurile de la nivel de
+# modul din teste, făcute la colectare). Altfel `edgeguard.config` ar citi căile implicite de producție
+# (/var/lib/edge_guard/events.db, /opt/edge_guard/.env) și testele ar scrie în baza reală a panoului.
+_SAFE_DIR = Path(tempfile.mkdtemp(prefix="edgeguard-tests-"))
+os.environ["EDGE_SSD_MOUNT"] = str(_SAFE_DIR / "unmounted_ssd")
+os.environ["EDGE_FALLBACK_DB"] = str(_SAFE_DIR / "events.db")
+os.environ["EDGE_STATE_PATH"] = str(_SAFE_DIR / "runtime_state.json")
+os.environ["TELEGRAM_BOT_TOKEN"] = ""
+os.environ["TELEGRAM_CHAT_ID"] = ""
 TEST_API_KEY = "test-edgeguard-api-key-2026"
 
 

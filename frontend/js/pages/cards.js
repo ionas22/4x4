@@ -209,6 +209,7 @@ export default {
         <h3>Adaugă persoană (doar PIN)</h3>
         <div class="field"><label>Nume</label><input class="input" id="pp-name" maxlength="40" placeholder="ex. Andrei" /></div>
         <div class="field"><label>Tip</label>${segHtml('prole', PERSON_ROLES, role, 'full')}</div>
+        <div class="tiny muted" style="margin-top:-4px">Doar tipul <b>Senior</b> vede pagina Medicamente (doar ale lui). Ceilalți nu au acces la ea.</div>
         <div class="field-label" id="pp-title" style="text-align:center;margin-top:4px">Alege un PIN (4–8 cifre)</div>
         ${padHtml()}
         <div class="foot"><button class="btn ghost" data-a="cancel">Anulează</button></div>`, (m, close) => {

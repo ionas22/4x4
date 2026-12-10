@@ -227,6 +227,8 @@ class MedicationIn(BaseModel):
     dose: str = Field(default="", max_length=40)
     notes: str = Field(default="", max_length=200)
     times: list[str] = Field(..., min_length=1, max_length=8)
+    # Doar pentru administrator, când sunt mai mulți vârstnici; vârstnicul își adaugă mereu pentru el.
+    person_id: int | None = None
 
     @field_validator("times")
     @classmethod

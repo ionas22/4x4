@@ -465,12 +465,6 @@ class EdgeGuardHub:
                         acknowledged=True,
                         details={"uid": uid, "role": role, "level": level},
                     )
-            # Mementouri medicamente: cartela confirmă dozele scadente acum („am luat pastila")
-            if db_card is not None and self.home is not None:
-                try:
-                    await self.home.meds.confirm_by_rfid(label, uid)
-                except Exception as exc:  # pragma: no cover - confirmarea nu blochează CareLedger
-                    logger.warning("Confirmare medicament prin RFID eșuată: %s", exc)
             if uid in self.careledger_active_sessions:
                 started = self.careledger_active_sessions.pop(uid)
                 duration_s = int(max(0.0, now_mono - started["started_mono"]))

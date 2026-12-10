@@ -1,6 +1,6 @@
 // Punct de intrare: scalare scenă, bară laterală, router pe hash, banner alarmă, notificări live.
 import { api, live } from './api.js';
-import { can, currentAccess, initActivityPing, LEVEL_NAMES, lockNow, openUnlock } from './access.js';
+import { can, canMeds, currentAccess, initActivityPing, LEVEL_NAMES, lockNow, MEDS_LOCKED_MSG, openUnlock } from './access.js';
 import { icon } from './icons.js';
 import { osk } from './keyboard.js';
 import { homeSettings } from './settings-store.js';
@@ -19,7 +19,7 @@ const PAGES = { acasa: dashboard, climat: climate, vreme: weather, alerte: alert
 // [id, pictogramă, etichetă, nivel minim]
 const NAV = [
   ['acasa', 'home', 'Acasă', 'guest'],
-  ['medicamente', 'pill', 'Medicamente', 'guest'],
+  ['medicamente', 'pill', 'Medicamente', 'meds'],
   ['climat', 'thermo', 'Climat', 'user'],
   ['vreme', 'cloud', 'Vreme', 'user'],
   ['alerte', 'bell', 'Alerte', 'guest'],
@@ -72,7 +72,7 @@ function renderSidebar() {
     const a = e.target.closest('a[data-id]');
     if (a && !can(PAGE_LEVEL[a.dataset.id])) {
       e.preventDefault();
-      openUnlock(PAGE_LEVEL[a.dataset.id], `Pagina „${a.title}” necesită o cartelă de ${LEVEL_NAMES[PAGE_LEVEL[a.dataset.id]].toLowerCase()}.`);
+      denyPage(a.dataset.id, a.title);
     }
   });
   $('#sb-conn').addEventListener('click', () => { location.hash = '#/setari'; });
@@ -86,6 +86,13 @@ function renderSidebar() {
 
 function updateOskButton() {
   $('#sb-osk')?.classList.toggle('ok', osk.enabled);
+}
+
+/** Fereastra de deblocare potrivită paginii refuzate. */
+function denyPage(id, title = id) {
+  const lvl = PAGE_LEVEL[id];
+  if (lvl === 'meds') openUnlock('user', MEDS_LOCKED_MSG);
+  else openUnlock(lvl, `Pagina „${title}” necesită o cartelă de ${LEVEL_NAMES[lvl].toLowerCase()}.`);
 }
 
 function openSessionMenu() {
@@ -149,7 +156,7 @@ function route() {
   let id = (location.hash.replace(/^#\/?/, '').split('?')[0]) || 'acasa';
   if (live.state && PAGES[id] && !can(PAGE_LEVEL[id])) {
     // Fără nivelul necesar: rămânem pe pagina principală și cerem cartela.
-    if (live.state) openUnlock(PAGE_LEVEL[id]);
+    if (live.state) denyPage(id);
     id = 'acasa';
     history.replaceState(null, '', '#/acasa');
   }
@@ -169,9 +176,18 @@ window.addEventListener('hashchange', route);
 
 // ------------------------------------------------ Banner alarmă & toasts
 let lastEventId = null;
+let lastSessionKey = null;
 function handleState(s) {
   if (s?.home?.timezone) setTimezone(s.home.timezone);
   updateSidebar(s);
+
+  // Vârstnicul care intră cu PIN-ul lui ajunge direct la medicamentele lui.
+  const sess = s?.access?.session;
+  const sessionKey = sess ? `${sess.via}:${sess.person_id ?? sess.uid ?? sess.label}` : null;
+  if (sessionKey !== lastSessionKey) {
+    lastSessionKey = sessionKey;
+    if (s?.access?.meds_access === 'senior' && currentId !== 'medicamente') location.hash = '#/medicamente';
+  }
 
   const slot = $('#banner-slot');
   const a = s?.alarm;
@@ -183,6 +199,14 @@ function handleState(s) {
     $('#banner-ack').onclick = () => {
       if (can('user')) guard(api.post('/api/acknowledge'), 'Alarmă confirmată');
       else location.hash = '#/alerte';
+    };
+  } else if (s?.home?.meds_alert?.due_now && currentId !== 'medicamente') {
+    // Memento pe ecranul comun, fără numele medicamentelor.
+    const ma = s.home.meds_alert;
+    slot.innerHTML = `<button class="setup-banner meds-banner" id="meds-banner">${icon('pill')}E ora medicamentelor${ma.persons?.length ? ` pentru ${esc(ma.persons.join(', '))}` : ''} · ${canMeds() ? 'deschide' : 'intră cu PIN-ul'}</button>`;
+    $('#meds-banner').onclick = () => {
+      if (canMeds()) location.hash = '#/medicamente';
+      else openUnlock('user', MEDS_LOCKED_MSG);
     };
   } else if (s?.access?.setup_mode) {
     slot.innerHTML = `<button class="setup-banner" id="setup-banner">${icon('fingerprint')}Mod configurare: înrolează o cartelă de administrator pentru a activa blocarea</button>`;

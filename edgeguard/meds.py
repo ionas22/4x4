@@ -1,10 +1,12 @@
-"""Mementouri pentru medicamente confirmate cu cartela RFID și istoricul aderenței.
+"""Mementouri pentru medicamentele persoanei vârstnice și istoricul aderenței.
 
-Fiecare medicament are una sau mai multe ore fixe pe zi (ora locală a panoului). Când sosește
-ora, bucla panoului creează doza („pending") și un eveniment de memento — exact ca mementourile
-din Notițe. Doza se confirmă apropiind orice cartelă înrolată de cititor („am luat pastila"),
-cu până la `EARLY_CONFIRM_MIN` minute înainte de oră; dacă nu e confirmată în `MISSED_AFTER_MIN`
-minute, devine „ratată" și apare o alertă de tip warning.
+Medicamentele aparțin unei persoane de tip „senior" (înregistrată cu PIN, fără cartelă). Doar ea
+(intrată cu PIN-ul ei) și administratorul văd detaliile; pe ecranul comun apare numai un memento
+generic („E ora medicamentelor pentru …"), fără numele medicamentelor.
+
+Când sosește ora, bucla panoului creează doza („pending") și un eveniment de memento. Vârstnicul
+confirmă din pagina lui („Am luat pastila"), cu până la `EARLY_CONFIRM_MIN` minute înainte de oră;
+dacă doza nu e confirmată în `MISSED_AFTER_MIN` minute, devine „ratată".
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ EARLY_CONFIRM_MIN = 30
 MISSED_AFTER_MIN = 60
 # Dozele unui medicament arhivat care nu mai sunt urmărite (nu intră în aderență)
 SKIPPED = "skipped"
+SENIOR_ROLE = "senior"
 
 
 def to_utc_iso(value: dt.datetime) -> str:
@@ -44,6 +47,21 @@ class MedicationService:
         h, m = (int(x) for x in hhmm.split(":"))
         return dt.datetime.combine(day, dt.time(h, m), tzinfo=self.home.tz())
 
+    async def seniors(self) -> dict[int, str]:
+        """Persoanele vârstnice înregistrate (id -> nume)."""
+        return {p["id"]: p["name"] for p in await self.store.list_persons() if p["role"] == SENIOR_ROLE}
+
+    async def active_meds(self, person_id: int | None = None) -> list[dict[str, Any]]:
+        """Medicamentele urmărite: doar cele ale unei persoane vârstnice existente."""
+        seniors = await self.seniors()
+        if not seniors:
+            return []
+        if None in {m["person_id"] for m in await self.store.list_medications()}:
+            # Medicamente adăugate înainte de legarea de persoană -> trec la primul vârstnic.
+            await self.store.claim_orphan_medications(min(seniors))
+        meds = await self.store.list_medications(person_id=person_id)
+        return [m for m in meds if m["person_id"] in seniors]
+
     def _today_slots(self, meds: list[dict[str, Any]], now: dt.datetime) -> list[tuple[dict[str, Any], str, dt.datetime]]:
         """Orele de azi ale fiecărui medicament, de la momentul adăugării lui încolo."""
         out: list[tuple[dict[str, Any], str, dt.datetime]] = []
@@ -65,24 +83,29 @@ class MedicationService:
 
     # ------------------------------------------------------------- bucla panoului
     async def tick(self) -> list[dict[str, Any]]:
-        """Creează dozele ajunse la scadență și marchează ca ratate pe cele neconfirmate."""
+        """Creează dozele ajunse la scadență și marchează ca ratate pe cele neconfirmate.
+
+        Evenimentele (vizibile tuturor în Alerte) nu conțin numele medicamentelor."""
         now = self._now()
         fired: list[dict[str, Any]] = []
-        meds = await self.store.list_medications()
+        seniors = await self.seniors()
+        meds = await self.active_meds()
+        due_by_person: dict[int, int] = {}
         for med, t, slot in self._today_slots(meds, now):
             if slot > now:
                 continue
-            created = await self.store.ensure_dose(med["id"], now.date().isoformat(), t, to_utc_iso(slot))
-            if created:
-                label = f"{med['name']} ({med['dose']})" if med["dose"] else med["name"]
-                fired.append(
-                    await self._event(
-                        "medication_due",
-                        "info",
-                        f"Este ora medicamentului: {label} · apropie cartela când l-ai luat",
-                        {"med_id": med["id"], "slot": t},
-                    )
+            if await self.store.ensure_dose(med["id"], now.date().isoformat(), t, to_utc_iso(slot)):
+                due_by_person[med["person_id"]] = due_by_person.get(med["person_id"], 0) + 1
+        for pid, count in due_by_person.items():
+            fired.append(
+                await self._event(
+                    "medication_due",
+                    "info",
+                    f"E ora medicamentelor pentru {seniors.get(pid, 'vârstnic')} "
+                    f"({count} {'doză' if count == 1 else 'doze'}) · intră cu PIN-ul pentru detalii",
+                    {"person_id": pid, "count": count},
                 )
+            )
 
         limit = now.astimezone(dt.timezone.utc) - dt.timedelta(minutes=MISSED_AFTER_MIN)
         active_ids = {m["id"] for m in meds}
@@ -96,20 +119,19 @@ class MedicationService:
                     await self._event(
                         "medication_missed",
                         "warning",
-                        f"Doză neconfirmată: {dose['med_name']} de la {dose['slot_time']}",
-                        {"med_id": dose["med_id"], "dose_id": dose["id"], "slot": dose["slot_time"]},
+                        f"Doză neconfirmată de la {dose['slot_time']} ({seniors.get(dose['person_id'], 'vârstnic')})",
+                        {"person_id": dose["person_id"], "dose_id": dose["id"], "slot": dose["slot_time"]},
                     )
                 )
         return fired
 
     # --------------------------------------------------------------- confirmare
-    async def confirmable_doses(self) -> list[dict[str, Any]]:
+    async def confirmable_doses(self, person_id: int | None = None) -> list[dict[str, Any]]:
         """Dozele care pot fi confirmate acum: scadente (pending) sau care urmează în fereastra de 30 min."""
         now = self._now()
         today = now.date().isoformat()
-        meds = await self.store.list_medications()
         result: list[dict[str, Any]] = []
-        for med, t, slot in self._today_slots(meds, now):
+        for med, t, slot in self._today_slots(await self.active_meds(person_id), now):
             if slot - dt.timedelta(minutes=EARLY_CONFIRM_MIN) > now:
                 continue
             await self.store.ensure_dose(med["id"], today, t, to_utc_iso(slot))
@@ -118,42 +140,35 @@ class MedicationService:
                 result.append(dose)
         return result
 
-    async def confirm_by_rfid(self, label: str, uid: str) -> list[dict[str, Any]]:
-        """Orice cartelă înrolată confirmă toate dozele scadente acum („am luat pastila")."""
-        return await self.confirm_doses(await self.confirmable_doses(), by=label, via="rfid", details={"uid": uid})
-
     async def confirm_dose(self, dose_id: int, by: str) -> dict[str, Any] | None:
         dose = await self.store.get_dose(dose_id)
         if dose is None:
             return None
         if dose["status"] == "taken":
             return dose
-        await self.confirm_doses([dose], by=by, via="panel", details={})
+        await self.confirm_doses([dose], by=by, via="panel")
         return await self.store.get_dose(dose_id)
 
-    async def confirm_doses(
-        self, doses: list[dict[str, Any]], by: str, via: str, details: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    async def confirm_doses(self, doses: list[dict[str, Any]], by: str, via: str) -> list[dict[str, Any]]:
         if not doses:
             return []
         now_iso = to_utc_iso(dt.datetime.now(dt.timezone.utc))
         for d in doses:
             await self.store.set_dose_status(d["id"], "taken", taken_at=now_iso, by=by, via=via)
-        names = ", ".join(f"{d['med_name']} ({d['slot_time']})" for d in doses)
-        late = [d for d in doses if d["status"] == "missed"]
         await self._event(
             "medication_taken",
             "info",
-            f"Medicament luat: {names} · confirmat de {by}{' (după ce fusese ratat)' if late else ''}",
-            {**details, "dose_ids": [d["id"] for d in doses], "via": via, "by": by},
+            f"Medicamente confirmate de {by} ({len(doses)} {'doză' if len(doses) == 1 else 'doze'})",
+            {"dose_ids": [d["id"] for d in doses], "via": via, "by": by},
         )
         return doses
 
     # -------------------------------------------------------------- vizualizare
-    async def today_view(self) -> dict[str, Any]:
+    async def today_view(self, person_id: int | None = None) -> dict[str, Any]:
         now = self._now()
         today = now.date().isoformat()
-        meds = await self.store.list_medications()
+        seniors = await self.seniors()
+        meds = await self.active_meds(person_id)
         doses = {(d["med_id"], d["slot_time"]): d for d in await self.store.list_doses(today, today)}
         items: list[dict[str, Any]] = []
         for med, t, slot in self._today_slots(meds, now):
@@ -162,11 +177,13 @@ class MedicationService:
             if status == SKIPPED:
                 continue
             can_confirm = status == "pending" or (
-                status in ("upcoming",) and slot - dt.timedelta(minutes=EARLY_CONFIRM_MIN) <= now
+                status == "upcoming" and slot - dt.timedelta(minutes=EARLY_CONFIRM_MIN) <= now
             )
             items.append(
                 {
                     "med_id": med["id"],
+                    "person_id": med["person_id"],
+                    "person_name": seniors.get(med["person_id"]),
                     "name": med["name"],
                     "dose": med["dose"],
                     "notes": med["notes"],
@@ -188,14 +205,26 @@ class MedicationService:
             "missed": sum(1 for i in items if i["status"] == "missed"),
             "total": len(items),
             "meds_count": len(meds),
+            "seniors": [{"id": k, "name": v} for k, v in seniors.items()],
             "early_confirm_min": EARLY_CONFIRM_MIN,
             "missed_after_min": MISSED_AFTER_MIN,
         }
 
-    async def history(self, days: int) -> dict[str, Any]:
+    async def alert_view(self) -> dict[str, Any]:
+        """Memento pentru ecranul comun: doar câte doze sunt de luat acum și pentru cine (fără detalii)."""
+        view = await self.today_view()
+        due = [i for i in view["items"] if i["status"] == "pending"]
+        names = sorted({i["person_name"] for i in due if i["person_name"]})
+        return {"due_now": len(due), "persons": names}
+
+    async def history(self, days: int, person_id: int | None = None) -> dict[str, Any]:
         today = self._now().date()
         start = today - dt.timedelta(days=days - 1)
-        doses = [d for d in await self.store.list_doses(start.isoformat(), today.isoformat()) if d["status"] != SKIPPED]
+        doses = [
+            d
+            for d in await self.store.list_doses(start.isoformat(), today.isoformat())
+            if d["status"] != SKIPPED and (person_id is None or d["person_id"] == person_id)
+        ]
         by_day: dict[str, dict[str, int]] = {}
         for i in range(days):
             key = (start + dt.timedelta(days=i)).isoformat()

@@ -18,7 +18,7 @@ import time
 
 # Dacă hub.py este re-importat proaspăt după `sys.modules.pop("hub")` (ex. în fixture-urile pytest
 # cu variabile de mediu noi), reîncărcăm curat și submodulele `edgeguard.*`.
-if "edgeguard.api" in sys.modules:
+if any(m == "edgeguard" or m.startswith("edgeguard.") for m in sys.modules):
     for _mod_name in [
         m for m in list(sys.modules) if m == "edgeguard" or m.startswith("edgeguard.")
     ]:

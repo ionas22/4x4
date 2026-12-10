@@ -1,7 +1,7 @@
-// Ecranul „Medicamente" pentru persoane în vârstă: text mare, următoarea pastilă, confirmare cu cartela
-// RFID („am luat pastila") și istoricul aderenței. Vizibil fără deblocare; gestionarea cere administrator.
+// Ecranul „Medicamente" al persoanei vârstnice: text mare, următoarea pastilă, butonul „Am luat pastila"
+// și istoricul aderenței. Deschis doar vârstnicului (PIN-ul lui) și administratorului.
 import { api } from '../api.js';
-import { can, openUnlock } from '../access.js';
+import { currentAccess } from '../access.js';
 import { icon } from '../icons.js';
 import { $, confirmModal, esc, fmtTime, guard, localParts, openModal, toast } from '../ui.js';
 
@@ -62,7 +62,9 @@ export default {
     function renderHead() {
       const p = localParts();
       const weekday = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
-      $('#sr-greet', root).textContent = `${greeting(p.hh)}!`;
+      const acc = currentAccess();
+      const name = acc.meds_access === 'senior' ? acc.session?.label : null;
+      $('#sr-greet', root).textContent = `${greeting(p.hh)}${name ? `, ${name}` : ''}!`;
       $('#sr-date', root).textContent = `${DAY_NAMES[weekday]}, ${p.d} ${MONTHS[p.m - 1]} · ${pad2(p.hh)}:${pad2(p.mm)}`;
     }
 
@@ -71,7 +73,7 @@ export default {
       if (!today) { el.innerHTML = ''; return; }
       if (!today.meds_count) {
         el.innerHTML = `<div class="sr-empty">${icon('pill')}<div class="sr-big">Niciun medicament programat</div>
-          <div class="small muted">Un îngrijitor le poate adăuga din „Gestionează”.</div></div>`;
+          <div class="small muted">${today.seniors?.length ? 'Adaugă-le din „Gestionează”.' : 'Înregistrează întâi persoana vârstnică: Setări → Cartele → Persoane cu PIN, tip Senior.'}</div></div>`;
         return;
       }
       const due = today.items.filter((i) => i.can_confirm && i.status !== 'taken');
@@ -80,10 +82,8 @@ export default {
         el.innerHTML = `
           <div class="sr-label now">${icon('bell')}E ora medicamentului</div>
           <div class="sr-meds">${due.map((i) => `<div class="sr-med"><span class="sr-time">${esc(i.time)}</span><div><div class="sr-name">${esc(i.name)}</div>${i.dose ? `<div class="sr-dose">${esc(i.dose)}</div>` : ''}${i.notes ? `<div class="tiny muted">${esc(i.notes)}</div>` : ''}</div></div>`).join('')}</div>
-          <div class="sr-cta"><div class="rfid-orb sr-orb">${icon('fingerprint')}</div>
-            <div><div class="sr-cta-t">După ce iei pastila,<br/>apropie cartela de cititor</div>
-            <div class="tiny muted">Confirmarea apare aici imediat.</div></div></div>
-          ${can('admin') ? `<button class="btn sm ghost sr-manual" data-a="confirm-now">${icon('check')}Confirmă fără cartelă</button>` : ''}`;
+          <button class="sr-take" data-a="confirm-now">${icon('check')}Am luat pastila</button>
+          <div class="tiny muted" style="text-align:center">Apasă după ce ai luat ${due.length === 1 ? 'medicamentul' : 'toate medicamentele de mai sus'}.</div>`;
         return;
       }
       if (n) {
@@ -93,7 +93,7 @@ export default {
           <div class="sr-name">${esc(n.name)}</div>
           ${n.dose ? `<div class="sr-dose">${esc(n.dose)}</div>` : ''}
           ${n.notes ? `<div class="small muted" style="margin-top:4px">${esc(n.notes)}</div>` : ''}
-          <div class="small muted" style="margin-top:auto">Poți confirma cu cartela cu până la ${today.early_confirm_min} minute înainte.</div>`;
+          <div class="small muted" style="margin-top:auto">Butonul „Am luat pastila” apare cu ${today.early_confirm_min} de minute înainte.</div>`;
         return;
       }
       const allOk = today.missed === 0;
@@ -161,9 +161,11 @@ export default {
 
     // ------------------------------------------------------------ gestionare
     async function manageModal() {
-      if (!can('admin')) { openUnlock('admin', 'Gestionarea medicamentelor necesită o cartelă de administrator (îngrijitor).'); return; }
       let meds = [];
-      const load = async () => { meds = (await api.get('/api/meds')).medications; };
+      let seniors = [];
+      const load = async () => { ({ medications: meds, seniors } = await api.get('/api/meds')); };
+      const ownerName = (id) => seniors.find((p) => p.id === id)?.name || '';
+      const isAdmin = currentAccess().meds_access === 'admin';
       try { await load(); } catch (e) { toast(e.message, 'error'); return; }
       openModal('<div id="mm"></div>', (m, close) => {
         m.classList.add('wide');
@@ -174,15 +176,16 @@ export default {
             <div class="sr-hist-list">${meds.length ? meds.map((x) => `<div class="card-row">
               <span style="width:18px;height:18px;color:var(--orange)">${icon('pill')}</span>
               <div class="grow" style="min-width:0"><div class="small strong ellipsis">${esc(x.name)}${x.dose ? ` · <span class="muted">${esc(x.dose)}</span>` : ''}</div>
-                <div class="tiny muted">${x.times.map(esc).join(' · ')}</div></div>
+                <div class="tiny muted">${x.times.map(esc).join(' · ')}${isAdmin && seniors.length > 1 ? ` · ${esc(ownerName(x.person_id))}` : ''}</div></div>
               <button class="icon-btn" data-edit="${x.id}" title="Modifică">${icon('edit')}</button>
               <button class="icon-btn" data-del="${x.id}" title="Șterge">${icon('trash')}</button></div>`).join('')
               : `<div class="empty-state">${icon('pill')}Niciun medicament încă.</div>`}</div>
-            <div class="tiny muted" style="line-height:1.5">Doza se confirmă cu orice cartelă înrolată, cu până la 30 min înainte de oră. Dacă nu e confirmată în 60 min, apare ca ratată în Alerte.</div>
+            <div class="tiny muted" style="line-height:1.5">Medicamentele sunt salvate doar pentru ${isAdmin ? 'persoana vârstnică' : 'tine'}. Se confirmă cu „Am luat pastila” (cu până la 30 min înainte); neconfirmate în 60 min apar ca ratate.</div>
             <div class="foot"><button class="btn ghost" data-a="close">Închide</button><button class="btn primary" data-a="add">${icon('plus')}Adaugă medicament</button></div>`;
         };
         const paintForm = (med) => {
           const times = new Set(med?.times || []);
+          let owner = med?.person_id ?? seniors[0]?.id ?? null;
           let h = 8;
           let mi = 0;
           host.innerHTML = `
@@ -191,6 +194,7 @@ export default {
               <div class="field"><label>Nume</label><input class="input" id="mf-name" maxlength="60" placeholder="ex. Aspirină" value="${esc(med?.name || '')}" /></div>
               <div class="field"><label>Doză</label><input class="input" id="mf-dose" maxlength="40" placeholder="ex. 1 comprimat" value="${esc(med?.dose || '')}" /></div>
             </div>
+            ${isAdmin && !med && seniors.length > 1 ? `<div class="field"><label>Pentru</label><div class="seg full" data-seg="owner">${seniors.map((p) => `<button type="button" data-v="${p.id}" class="${p.id === owner ? 'active' : ''}">${esc(p.name)}</button>`).join('')}</div></div>` : ''}
             <div class="field"><label>Observații</label><input class="input" id="mf-notes" maxlength="200" placeholder="ex. după masă" value="${esc(med?.notes || '')}" /></div>
             <div class="field"><label>Orele din zi</label>
               <div class="sr-times" id="mf-times"></div>
@@ -210,6 +214,12 @@ export default {
           };
           paintTimes();
           host.onclick = async (e) => {
+            const seg = e.target.closest('[data-seg="owner"] button');
+            if (seg) {
+              owner = Number(seg.dataset.v);
+              seg.parentElement.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === seg));
+              return;
+            }
             const t = e.target.closest('[data-t]')?.dataset.t;
             if (t) {
               if (t === 'h+') h = (h + 1) % 24;
@@ -231,6 +241,7 @@ export default {
                 notes: $('#mf-notes', host).value.trim(),
                 times: [...times].sort(),
               };
+              if (isAdmin && !med && owner != null) body.person_id = owner;
               if (!body.name) { toast('Scrie numele medicamentului.', 'error'); return; }
               if (!body.times.length) { toast('Adaugă cel puțin o oră.', 'error'); return; }
               try {
@@ -270,8 +281,8 @@ export default {
       if (a === 'confirm-now') {
         try {
           const r = await api.post('/api/meds/confirm-now');
-          toast(r.confirmed ? 'Medicament confirmat' : 'Nimic de confirmat acum', r.confirmed ? 'ok' : 'info');
-        } catch (err) { if (!err.accessDenied) toast(err.message, 'error'); }
+          if (!r.confirmed) toast('Nimic de confirmat acum', 'info');
+        } catch (err) { toast(err.message, 'error'); }
       }
     });
 
